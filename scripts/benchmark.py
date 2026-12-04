@@ -82,9 +82,9 @@ def main():
     def status():
         counters = dict(line.split("\t") for line in sql("""
 SHOW GLOBAL STATUS WHERE Variable_name IN ('Com_select','Com_insert','Com_delete','Com_update',
- 'Com_commit','Innodb_row_lock_waits','Innodb_row_lock_time','Innodb_deadlocks');
+ 'Com_commit','Innodb_row_lock_waits','Innodb_row_lock_time');
 """).splitlines())
-        if len(counters) != 8:
+        if len(counters) != 7:
             raise RuntimeError(f"missing MySQL status counters: {list(counters)}")
         return counters
 
@@ -136,10 +136,12 @@ SHOW GLOBAL STATUS WHERE Variable_name IN ('Com_select','Com_insert','Com_delete
                 phases.wait()
                 before = status()
                 started_at = time.time()
+                cpu_start = time.process_time()
                 start = time.monotonic()
                 phases.wait()
                 phases.wait()
                 elapsed = time.monotonic() - start
+                driver_cores = (time.process_time() - cpu_start) / elapsed
                 after = status()
                 results = [job.result() for job in jobs]
         except threading.BrokenBarrierError:
@@ -154,7 +156,7 @@ SHOW GLOBAL STATUS WHERE Variable_name IN ('Com_select','Com_insert','Com_delete
             raise RuntimeError("SQL reconciliation failed")
         record = dict(workload=workload, pattern=pattern, concurrency=concurrency, round=round_number,
                       started_at=started_at, seconds=round(elapsed, 3), final_relationships=len(actual), discrepancies=0,
-                      errors=0, conflicts=0,
+                      errors=0, conflicts=0, driver_cores=round(driver_cores, 3),
                       mysql_delta={name: int(after[name]) - int(before[name]) for name in before})
         for kind in ("read", "write"):
             times = [t for _, samples in results for t in samples[kind]]
