@@ -1,0 +1,22 @@
+spring:
+  application:
+    name: likeflow
+  mvc:
+    servlet:
+      path: /api
+  datasource:
+    url: ${LIKEFLOW_DB_URL}
+    username: ${LIKEFLOW_DB_USER}
+    password: ${LIKEFLOW_DB_PASSWORD:}
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: false
+server:
+  address: ${LIKEFLOW_BIND_ADDRESS:127.0.0.1}
+  port: ${LIKEFLOW_PORT:9199}
+  servlet:
+    session:
+      persistent: false
+      cookie:
+        http-only: true
+        same-site: lax
