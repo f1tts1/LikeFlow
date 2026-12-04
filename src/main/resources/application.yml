@@ -8,6 +8,18 @@ spring:
     url: ${LIKEFLOW_DB_URL}
     username: ${LIKEFLOW_DB_USER}
     password: ${LIKEFLOW_DB_PASSWORD:}
+  data:
+    redis:
+      client-type: jedis
+      host: ${LIKEFLOW_REDIS_HOST:127.0.0.1}
+      port: ${LIKEFLOW_REDIS_PORT:36379}
+      password: ${LIKEFLOW_REDIS_PASSWORD:}
+      connect-timeout: 1s
+      timeout: 1s
+  session:
+    timeout: ${LIKEFLOW_SESSION_TIMEOUT:30m}
+    redis:
+      namespace: ${LIKEFLOW_SESSION_NAMESPACE:likeflow:s2:session}
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: false
@@ -16,7 +28,8 @@ server:
   port: ${LIKEFLOW_PORT:9199}
   servlet:
     session:
-      persistent: false
       cookie:
+        name: SESSION
+        path: /
         http-only: true
         same-site: lax

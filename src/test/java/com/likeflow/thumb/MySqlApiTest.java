@@ -8,6 +8,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.core.io.FileSystemResource;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
@@ -15,8 +16,11 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
 import javax.sql.DataSource;
+import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CyclicBarrier;
@@ -39,6 +43,7 @@ class MySqlApiTest {
     @Autowired TestRestTemplate http;
     @Autowired DataSource dataSource;
     @Autowired JdbcTemplate jdbc;
+    @Autowired StringRedisTemplate redis;
 
     @DynamicPropertySource
     static void mysql(DynamicPropertyRegistry properties) throws SQLException {
@@ -53,6 +58,7 @@ class MySqlApiTest {
         properties.add("spring.datasource.username", () -> USER);
         properties.add("spring.datasource.password", () -> PASSWORD);
         properties.add("spring.datasource.hikari.connection-init-sql", () -> "SET SESSION innodb_lock_wait_timeout=2");
+        properties.add("spring.session.redis.namespace", () -> "likeflow:test:" + SCHEMA);
     }
 
     @AfterAll
@@ -113,6 +119,38 @@ class MySqlApiTest {
         expect(get("/user/login?userId=999", first), 404, 40400);
         assertThat(expect(get("/user/get/login", first), 200, 0).isNull()).isTrue();
         assertState(second, 201, false, 1);
+    }
+
+    @Test
+    void rotatesSessionCookieAndPreservesExactUserIdInRedis() {
+        runSql("seed");
+        long largeId = 9007199254740993L;
+        jdbc.update("INSERT INTO user(id,username) VALUES (?, 'large user')", largeId);
+        String oldCookie = login(101);
+        var switched = get("/user/login?userId=" + largeId, oldCookie);
+        assertThat(expect(switched, 200, 0).get("id").textValue()).isEqualTo(Long.toString(largeId));
+        String header = switched.getHeaders().getFirst(HttpHeaders.SET_COOKIE);
+        assertThat(header).startsWith("SESSION=").contains("Path=/", "HttpOnly", "SameSite=Lax");
+        String cookie = Objects.requireNonNull(header).split(";", 2)[0];
+        assertThat(cookie).isNotEqualTo(oldCookie);
+        assertThat(expect(get("/user/get/login", oldCookie), 200, 0).isNull()).isTrue();
+        assertThat(expect(get("/user/get/login", cookie), 200, 0).get("id").textValue())
+                .isEqualTo(Long.toString(largeId));
+
+        String sessionId = new String(Base64.getDecoder().decode(cookie.substring("SESSION=".length())),
+                StandardCharsets.UTF_8);
+        String key = "likeflow:test:" + SCHEMA + ":sessions:" + sessionId;
+        assertThat(redis.getExpire(key)).isBetween(1L, 1800L);
+        assertThat(redis.opsForHash().get(key, "sessionAttr:login_user").toString()).contains(Long.toString(largeId));
+        String foreignKey = "likeflow:test:other:" + SCHEMA + ":sessions:" + sessionId;
+        redis.rename(key, foreignKey);
+        try {
+            assertThat(expect(get("/user/get/login", cookie), 200, 0).isNull()).isTrue();
+        } finally {
+            redis.rename(foreignKey, key);
+        }
+        assertThat(redis.expire(key, Duration.ZERO)).isTrue();
+        assertThat(expect(get("/user/get/login", cookie), 200, 0).isNull()).isTrue();
     }
 
     @Test

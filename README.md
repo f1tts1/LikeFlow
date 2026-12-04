@@ -1,10 +1,10 @@
 # LikeFlow
 
-LikeFlow 使用 MySQL 保存点赞明细和博客计数，使用 JVM 内的 HTTP Session 保存演示登录态。运行需要 Java 21 和 MySQL 8.4，构建使用仓库内的 Maven Wrapper 3.9.9。按已有用户 ID 登录仅用于受控演示，应用默认监听回环地址。
+LikeFlow 使用 MySQL 保存点赞明细和博客计数，Redis 保存演示登录态。运行需要 Java 21、MySQL 8.4 和 Redis 7.4，构建使用仓库内的 Maven Wrapper 3.9.9。按已有用户 ID 登录仅用于受控演示，应用默认监听回环地址。
 
 ## 从空库运行
 
-使用现有的 MySQL 8.4 实例，或设置 `MYSQL_ROOT_PASSWORD` 后运行 `docker compose up -d --wait`，在本机 33316 启动 MySQL 8.4.13。以管理员连接 MySQL，创建 schema 和应用账号。以下密码占位符需替换为实际值。
+设置 `MYSQL_ROOT_PASSWORD` 后运行 `docker compose up -d --wait`，在本机 33316 启动 MySQL 8.4.13，在 36379 启动 Redis 7.4.12。Compose 使用独立数据卷，Redis 启用 AOF 并每秒同步。接入现有 Redis 时按 `.env.example` 配置连接和专用命名空间。以管理员连接 MySQL，创建 schema 和应用账号。以下密码占位符需替换为实际值。
 
 ```sql
 CREATE DATABASE likeflow CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
@@ -38,9 +38,11 @@ export LIKEFLOW_DB_USER=likeflow
 java -jar target/likeflow-1.0.0.jar
 ```
 
-`verify` 用独立 MySQL 连接创建随机命名的测试 schema，再在该 schema 运行真实 HTTP、并发和回滚测试。测试账号需要建删测试库、建表和建触发器权限，请使用隔离实例。运行 Jar 的账号只需上述数据权限。其他环境变量见 [.env.example](.env.example)。
+`verify` 在随机命名的 MySQL schema 和 Redis Session 命名空间运行真实 HTTP、并发和回滚测试。测试账号需要建删测试库、建表和建触发器权限，请使用隔离实例。运行 Jar 的账号只需上述数据权限。其他环境变量见 [.env.example](.env.example)。
 
-另开终端运行 `curl -fsS http://127.0.0.1:9199/api/index` 检查进程，用 `python3 scripts/smoke.py` 在演示库验证登录、读、点、撤。用 `--phase before-restart` 留下一条赞，重启 Jar 后用 `--phase after-restart` 重新登录、验证该赞仍在并取消。用 `mysql -h127.0.0.1 -P33316 -uroot -p -N likeflow < sql/reconcile.sql` 对账，预期零行。
+另开终端运行 `curl -fsS http://127.0.0.1:9199/api/index` 检查进程，用 `python3 scripts/smoke.py` 在演示库验证登录、读、点、撤。用 `--phase before-restart --cookie-file /tmp/likeflow-smoke-session.json` 留下一条赞和两份会话 Cookie。重启 Jar 后以 `--phase after-restart` 和同一个 `--cookie-file` 复用登录态、验证该赞仍在并取消。验证后删除该临时文件。用 `mysql -h127.0.0.1 -P33316 -uroot -p -N likeflow < sql/reconcile.sql` 对账，预期零行。
+
+会话 Cookie 名为 `SESSION`，空闲期限默认 30 分钟。从 v1.0.0 升级时重新登录一次。会话存储不可用时，依赖身份读取或登录保存的请求以服务端错误结束。无 Cookie 的公开博客读仍可用。若 HTTP 响应在 MySQL 提交后中断，恢复连接后先查询状态再决定是否重试赞撤。
 
 ## HTTP 接口
 

@@ -4,13 +4,18 @@ import argparse
 from contextlib import closing
 from http.client import HTTPConnection
 import json
+import os
+from pathlib import Path
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=9199)
     parser.add_argument("--phase", choices=["cycle", "before-restart", "after-restart"], default="cycle")
+    parser.add_argument("--cookie-file", type=Path, help="private file to save or reuse both sessions across restart")
     args = parser.parse_args()
+    if args.phase != "cycle" and args.cookie_file is None:
+        parser.error("restart phases require --cookie-file")
     with closing(HTTPConnection("127.0.0.1", args.port, timeout=10)) as connection:
         def call(path, *, cookie=None, blog=None, status=200, code=0):
             headers = {"Cookie": cookie} if cookie else {}
@@ -44,15 +49,23 @@ def main():
         assert call("/user/get/login")[0] is None
         count = 1 if args.phase == "after-restart" else 0
         state(None, None, count)
-        first = login(101)
+        if args.phase == "after-restart":
+            first, second = json.loads(args.cookie_file.read_text())
+        else:
+            first, second = login(101), login(102)
+        assert first.startswith("SESSION=") and second.startswith("SESSION=")
         assert call("/user/get/login", cookie=first)[0]["id"] == "101"
+        assert call("/user/get/login", cookie=second)[0]["id"] == "102"
         state(first, bool(count), count)
         if args.phase != "after-restart":
             assert call("/thumb/do", cookie=first, blog="201")[0] is True
         state(first, True, 1)
-        state(login(102), False, 1)
+        state(second, False, 1)
         call("/thumb/do", cookie=first, blog="201", status=409, code=40900)
-        if args.phase != "before-restart":
+        if args.phase == "before-restart":
+            with os.fdopen(os.open(args.cookie_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
+                json.dump([first, second], output)
+        else:
             assert call("/thumb/undo", cookie=first, blog="201")[0] is True
             state(first, False, 0)
             call("/thumb/undo", cookie=first, blog="201", status=409, code=40900)
