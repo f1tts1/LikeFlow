@@ -89,7 +89,6 @@ SHOW GLOBAL STATUS WHERE Variable_name IN ('Com_select','Com_insert','Com_delete
         return counters
 
     def run_case(workload, pattern, concurrency, round_number):
-        sql("START TRANSACTION; DELETE FROM thumb; UPDATE blog SET thumbCount=0; COMMIT;")
         phases = threading.Barrier(concurrency + 1, timeout=max(30, args.warmup + args.seconds + 30))
 
         def worker(index):
@@ -164,6 +163,14 @@ SHOW GLOBAL STATUS WHERE Variable_name IN ('Com_select','Com_insert','Com_delete
             if times:
                 record[kind].update(percentiles(times))
         print(json.dumps(record), flush=True)
+        # Reset through the application so cached relationships are invalidated as well.
+        with closing(HTTPConnection("127.0.0.1", args.app_port, timeout=15)) as connection:
+            for user, blog in sorted(expected):
+                value, _ = request(connection, "/thumb/undo", cookies[user], blog)
+                if value is not True:
+                    raise RuntimeError("could not reset benchmark relationship")
+        if sql("SELECT userId,blogId FROM thumb") or sql(reconciliation):
+            raise RuntimeError("benchmark reset did not reconcile")
         time.sleep(args.cooldown)
 
     print(json.dumps({"users": 1000, "blogs": 100, "seed": 42, "initial_relationships": 0,

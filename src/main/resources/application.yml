@@ -23,6 +23,9 @@ spring:
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: false
+likeflow:
+  thumb-cache:
+    namespace: ${LIKEFLOW_THUMB_CACHE_NAMESPACE:likeflow:s2:thumb}
 server:
   address: ${LIKEFLOW_BIND_ADDRESS:127.0.0.1}
   port: ${LIKEFLOW_PORT:9199}

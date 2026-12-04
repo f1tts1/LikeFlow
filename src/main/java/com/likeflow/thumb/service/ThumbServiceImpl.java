@@ -23,12 +23,13 @@ public class ThumbServiceImpl implements ThumbService {
     private final BlogMapper blogMapper;
     private final ThumbMapper thumbMapper;
     private final TransactionTemplate transactions;
+    private final ThumbReadCache cache;
 
     @Override
     public Boolean doThumb(DoThumbRequest thumbRequest, HttpServletRequest request) {
         Long blogId = thumbRequest.blogId();
         User user = requireUser(blogId, request);
-        return transactions.execute(status -> {
+        return cache.write(user.getId(), () -> transactions.execute(status -> {
             lockBlog(blogId);
             Thumb thumb = new Thumb();
             thumb.setBlogId(blogId);
@@ -46,14 +47,14 @@ public class ThumbServiceImpl implements ThumbService {
             }
             requireOneRow(blogMapper.incrementThumbCount(blogId));
             return true;
-        });
+        }));
     }
 
     @Override
     public Boolean undoThumb(DoThumbRequest thumbRequest, HttpServletRequest request) {
         Long blogId = thumbRequest.blogId();
         User user = requireUser(blogId, request);
-        return transactions.execute(status -> {
+        return cache.write(user.getId(), () -> transactions.execute(status -> {
             lockBlog(blogId);
             int removed = thumbMapper.delete(Wrappers.<Thumb>lambdaQuery()
                     .eq(Thumb::getUserId, user.getId()).eq(Thumb::getBlogId, blogId));
@@ -63,7 +64,7 @@ public class ThumbServiceImpl implements ThumbService {
             requireOneRow(removed);
             requireOneRow(blogMapper.decrementThumbCount(blogId));
             return true;
-        });
+        }));
     }
 
     private User requireUser(Long blogId, HttpServletRequest request) {

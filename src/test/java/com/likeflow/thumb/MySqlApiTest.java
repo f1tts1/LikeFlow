@@ -1,6 +1,7 @@
 package com.likeflow.thumb;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.likeflow.thumb.service.ThumbReadCache;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -8,12 +9,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.core.io.FileSystemResource;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
@@ -23,14 +26,21 @@ import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.IntFunction;
 import java.util.stream.IntStream;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class MySqlApiTest {
@@ -44,6 +54,7 @@ class MySqlApiTest {
     @Autowired DataSource dataSource;
     @Autowired JdbcTemplate jdbc;
     @Autowired StringRedisTemplate redis;
+    @MockitoSpyBean ThumbReadCache cache;
 
     @DynamicPropertySource
     static void mysql(DynamicPropertyRegistry properties) throws SQLException {
@@ -59,6 +70,7 @@ class MySqlApiTest {
         properties.add("spring.datasource.password", () -> PASSWORD);
         properties.add("spring.datasource.hikari.connection-init-sql", () -> "SET SESSION innodb_lock_wait_timeout=2");
         properties.add("spring.session.redis.namespace", () -> "likeflow:test:" + SCHEMA);
+        properties.add("likeflow.thumb-cache.namespace", () -> "likeflow:test:thumb:" + SCHEMA);
     }
 
     @AfterAll
@@ -73,6 +85,9 @@ class MySqlApiTest {
 
     @BeforeEach
     void reset() {
+        try (var keys = redis.scan(ScanOptions.scanOptions().match("likeflow:test:thumb:" + SCHEMA + ":*").build())) {
+            keys.forEachRemaining(redis::unlink);
+        }
         runSql("create_table");
         jdbc.update("DELETE FROM thumb");
         jdbc.update("DELETE FROM blog");
@@ -151,6 +166,85 @@ class MySqlApiTest {
         }
         assertThat(redis.expire(key, Duration.ZERO)).isTrue();
         assertThat(expect(get("/user/get/login", cookie), 200, 0).isNull()).isTrue();
+    }
+
+    @Test
+    void fillsMixedStatusesAndRejectsRestoredPositiveAndNegativeSnapshots() {
+        runSql("seed");
+        String first = login(101);
+        String second = login(102);
+        expect(get("/blog/get?blogId=201", first), 200, 0);
+        String key = cacheKey(101);
+        var fields = redis.<String, String>opsForHash();
+        assertThat(fields.entries(key)).containsOnlyKeys("201");
+        assertThat(fields.get(key, "201")).endsWith(":0");
+        byte[] negative = redis.dump(key);
+        assertState(first, 201, false, 0);
+        assertThat(fields.entries(key)).containsOnlyKeys("201", "9007199254740993");
+
+        expect(thumb("do", first, 201), 200, 0);
+        redis.restore(key, negative, 5, TimeUnit.MINUTES, true);
+        assertState(first, 201, true, 1);
+        assertState(second, 201, false, 1);
+        Long thumbId = jdbc.queryForObject("SELECT id FROM thumb WHERE userId=101 AND blogId=201", Long.class);
+        assertThat(fields.get(key, "201")).endsWith(":" + thumbId);
+        byte[] positive = redis.dump(key);
+
+        expect(thumb("undo", first, 201), 200, 0);
+        redis.restore(key, positive, 5, TimeUnit.MINUTES, true);
+        assertState(first, 201, false, 0);
+        redis.unlink(key);
+        assertThat(expect(get("/user/get/login", first), 200, 0).get("id").asText()).isEqualTo("101");
+        assertState(first, 201, false, 0);
+        assertThat(fields.get(key, "201")).endsWith(":0");
+        assertReconciled();
+    }
+
+    @Test
+    void holdsTheSnapshotAcrossRefillAndSerializesTheSameUsersWrite() throws Exception {
+        runSql("seed");
+        String reader = login(101);
+        String writer = login(101);
+        String other = login(102);
+        var refillReached = new CountDownLatch(1);
+        var writerReached = new CountDownLatch(1);
+        var releaseRefill = new CountDownLatch(1);
+        doAnswer(call -> {
+            refillReached.countDown();
+            assertThat(releaseRefill.await(5, TimeUnit.SECONDS)).isTrue();
+            return call.callRealMethod();
+        }).when(cache).store(eq(101L), anyLong(), any());
+        doAnswer(call -> {
+            writerReached.countDown();
+            return call.callRealMethod();
+        }).when(cache).write(eq(101L), any());
+
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var read = pool.submit(() -> get("/blog/get?blogId=201", reader));
+            try {
+                assertThat(refillReached.await(5, TimeUnit.SECONDS)).isTrue();
+                var write = pool.submit(() -> thumb("do", writer, 201));
+                assertThat(writerReached.await(5, TimeUnit.SECONDS)).isTrue();
+                expect(thumb("do", other, 201), 200, 0);
+                assertThatThrownBy(() -> write.get(150, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                releaseRefill.countDown();
+                JsonNode old = expect(read.get(5, TimeUnit.SECONDS), 200, 0);
+                assertThat(old.get("hasThumb").booleanValue()).isFalse();
+                assertThat(old.get("thumbCount").intValue()).isZero();
+                expect(write.get(5, TimeUnit.SECONDS), 200, 0);
+                // Simulate the Redis server receiving an old refill after the writer completed.
+                String key = cacheKey(101);
+                var fields = redis.<String, String>opsForHash();
+                String oldField = fields.get(key, "201");
+                assertState(reader, 201, true, 2);
+                fields.put(key, "201", oldField);
+                assertState(reader, 201, true, 2);
+            } finally {
+                releaseRefill.countDown();
+            }
+        }
+        assertThat(likedUsers(201)).containsExactly(101L, 102L);
+        assertReconciled();
     }
 
     @Test
@@ -251,6 +345,7 @@ class MySqlApiTest {
         try {
             expect(thumb("do", cookie, 201), 500, 50001);
             assertThat(likedUsers(201)).isEmpty();
+            assertState(cookie, 201, false, 0);
             assertReconciled();
         } finally {
             jdbc.execute("DROP TRIGGER reject_count");
@@ -264,6 +359,7 @@ class MySqlApiTest {
             expect(thumb("undo", cookie, 201), 500, 50001);
             assertThat(jdbc.queryForObject("SELECT id FROM thumb WHERE userId=101 AND blogId=201", Long.class))
                     .isEqualTo(original);
+            assertState(cookie, 201, true, 1);
             assertReconciled();
         } finally {
             jdbc.execute("DROP TRIGGER reject_count");
@@ -280,6 +376,7 @@ class MySqlApiTest {
         expect(thumb("undo", cookie, 201), 500, 50001);
         assertThat(likedUsers(201)).containsExactly(101L);
         assertThat(jdbc.queryForObject("SELECT thumbCount FROM blog WHERE id=201", Integer.class)).isZero();
+        assertState(cookie, 201, true, 0);
     }
 
     @Test
@@ -310,6 +407,15 @@ class MySqlApiTest {
 
     private List<Long> likedUsers(long blogId) {
         return jdbc.queryForList("SELECT userId FROM thumb WHERE blogId=? ORDER BY userId", Long.class, blogId);
+    }
+
+    private String cacheKey(long userId) {
+        String pattern = "likeflow:test:thumb:" + SCHEMA + ":*:" + userId;
+        try (var keys = redis.scan(ScanOptions.scanOptions().match(pattern).build())) {
+            String key = keys.next();
+            assertThat(keys.hasNext()).isFalse();
+            return key;
+        }
     }
 
     private void assertReconciled() {

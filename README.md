@@ -44,6 +44,12 @@ java -jar target/likeflow-1.0.0.jar
 
 会话 Cookie 名为 `SESSION`，空闲期限默认 30 分钟。从 v1.0.0 升级时重新登录一次。会话存储不可用时，依赖身份读取或登录保存的请求以服务端错误结束。无 Cookie 的公开博客读仍可用。若 HTTP 响应在 MySQL 提交后中断，恢复连接后先查询状态再决定是否重试赞撤。
 
+## 点赞读缓存
+
+部署一个连接该 MySQL 库的应用实例。MySQL 事务同步提交点赞明细和计数。业务 Redis 缓存存储个人点赞状态，缺失或故障时回 MySQL。续期中的 Session 使用独立键前缀。变更和登录读共用分片锁，写入前使旧代次的缓存失效，登录读从同一个 MySQL 快照取计数及缓存缺失的状态。
+
+发布前暂停流量并等在途请求结束，再按 `sql/reconcile.sql` 对账和备份。直接调整 MySQL 数据后重新启动应用再开放流量。Redis 业务缓存可从 MySQL 重建，可用 `SCAN` 和 `UNLINK` 清理 `LIKEFLOW_THUMB_CACHE_NAMESPACE` 前缀下的键。完整 Redis 恢复前暂停流量，只有旧会话数据时切换 `LIKEFLOW_SESSION_NAMESPACE` 让用户重新登录，以免重新启用旧会话。
+
 ## HTTP 接口
 
 | 方法和路径 | 请求参数或 JSON | 成功数据 |
