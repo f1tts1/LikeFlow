@@ -10,6 +10,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.data.redis.core.ScanOptions;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -71,6 +72,7 @@ class MySqlApiTest {
         properties.add("spring.datasource.hikari.connection-init-sql", () -> "SET SESSION innodb_lock_wait_timeout=2");
         properties.add("spring.session.redis.namespace", () -> "likeflow:test:" + SCHEMA);
         properties.add("likeflow.thumb-cache.namespace", () -> "likeflow:test:thumb:" + SCHEMA);
+        properties.add("likeflow.thumb-cache.mode", () -> "redis");
     }
 
     @AfterAll
@@ -173,13 +175,17 @@ class MySqlApiTest {
         runSql("seed");
         String first = login(101);
         String second = login(102);
+        long initialGets = redisCalls("hget");
         expect(get("/blog/get?blogId=201", first), 200, 0);
+        assertThat(redisCalls("hget") - initialGets).isEqualTo(1);
         String key = cacheKey(101);
         var fields = redis.<String, String>opsForHash();
         assertThat(fields.entries(key)).containsOnlyKeys("201");
         assertThat(fields.get(key, "201")).endsWith(":0");
         byte[] negative = redis.dump(key);
+        long initialMultiGets = redisCalls("hmget");
         assertState(first, 201, false, 0);
+        assertThat(redisCalls("hmget") - initialMultiGets).isEqualTo(1);
         assertThat(fields.entries(key)).containsOnlyKeys("201", "9007199254740993");
 
         expect(thumb("do", first, 201), 200, 0);
@@ -416,6 +422,13 @@ class MySqlApiTest {
             assertThat(keys.hasNext()).isFalse();
             return key;
         }
+    }
+
+    private long redisCalls(String command) {
+        var info = redis.execute((RedisCallback<java.util.Properties>) connection ->
+                connection.serverCommands().info("commandstats"));
+        return Long.parseLong(Objects.requireNonNull(info).getProperty("cmdstat_" + command, "calls=0")
+                .split(",", 2)[0].substring("calls=".length()));
     }
 
     private void assertReconciled() {

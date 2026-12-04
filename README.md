@@ -35,7 +35,7 @@ export LIKEFLOW_TEST_PASSWORD="$MYSQL_ROOT_PASSWORD"
 export LIKEFLOW_DB_URL=jdbc:mysql://127.0.0.1:33316/likeflow
 export LIKEFLOW_DB_USER=likeflow
 # 在当前 shell 安全设置并导出 LIKEFLOW_DB_PASSWORD。
-java -jar target/likeflow-1.0.0.jar
+java -jar target/likeflow-2.0.0.jar
 ```
 
 `verify` 在随机命名的 MySQL schema 和 Redis Session 命名空间运行真实 HTTP、并发和回滚测试。测试账号需要建删测试库、建表和建触发器权限，请使用隔离实例。运行 Jar 的账号只需上述数据权限。其他环境变量见 [.env.example](.env.example)。
@@ -46,9 +46,11 @@ java -jar target/likeflow-1.0.0.jar
 
 ## 点赞读缓存
 
-部署一个连接该 MySQL 库的应用实例。MySQL 事务同步提交点赞明细和计数。业务 Redis 缓存存储个人点赞状态，缺失或故障时回 MySQL。续期中的 Session 使用独立键前缀。变更和登录读共用分片锁，写入前使旧代次的缓存失效，登录读从同一个 MySQL 快照取计数及缓存缺失的状态。
+部署一个连接该 MySQL 库的应用实例。MySQL 事务同步提交点赞明细和计数。业务 Redis 缓存存储个人点赞状态，缺失或故障时回 MySQL。Session 使用独立键前缀。变更和登录读共用分片锁，写入前使旧代次的缓存失效，登录读从同一个 MySQL 快照取计数及缓存缺失的状态。
 
 发布前暂停流量并等在途请求结束，再按 `sql/reconcile.sql` 对账和备份。直接调整 MySQL 数据后重新启动应用再开放流量。Redis 业务缓存可从 MySQL 重建，可用 `SCAN` 和 `UNLINK` 清理 `LIKEFLOW_THUMB_CACHE_NAMESPACE` 前缀下的键。完整 Redis 恢复前暂停流量，只有旧会话数据时切换 `LIKEFLOW_SESSION_NAMESPACE` 让用户重新登录，以免重新启用旧会话。
+
+`LIKEFLOW_THUMB_CACHE_MODE` 默认为 `redis`，可切换到 `caffeine` 或 `heavykeeper` 复测热点读。两个本地模式按用户和博客保存状态，上限 1,000 项，写后五分钟过期。HeavyKeeper 默认按博客计热，开启 `LIKEFLOW_THUMB_CACHE_PAIR_HEAT` 后按用户和博客的组合计热。`LIKEFLOW_THUMB_CACHE_NEGATIVE_L1=false` 可复测只缓存正值的表现。L1 在写入时与 Redis 缓存共用代次，赞撤的判断仍在 MySQL 事务内完成。
 
 ## HTTP 接口
 

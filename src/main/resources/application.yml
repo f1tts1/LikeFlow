@@ -26,6 +26,9 @@ mybatis-plus:
 likeflow:
   thumb-cache:
     namespace: ${LIKEFLOW_THUMB_CACHE_NAMESPACE:likeflow:s2:thumb}
+    mode: ${LIKEFLOW_THUMB_CACHE_MODE:redis}
+    pair-heat: ${LIKEFLOW_THUMB_CACHE_PAIR_HEAT:false}
+    negative-l1: ${LIKEFLOW_THUMB_CACHE_NEGATIVE_L1:true}
 server:
   address: ${LIKEFLOW_BIND_ADDRESS:127.0.0.1}
   port: ${LIKEFLOW_PORT:9199}
