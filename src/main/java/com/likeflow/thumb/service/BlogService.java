@@ -24,8 +24,7 @@ public class BlogService {
     private final BlogMapper blogMapper;
     private final ThumbMapper thumbMapper;
 
-    public BlogVO getBlogVOById(Long blogId, User user) {
-        ApiException.requirePositiveId(blogId);
+    public BlogVO getBlogVOById(long blogId, User user) {
         Blog blog = blogMapper.selectById(blogId);
         if (blog == null) {
             throw ApiException.notFound("博客不存在");

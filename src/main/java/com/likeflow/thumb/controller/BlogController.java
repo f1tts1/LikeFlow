@@ -1,5 +1,6 @@
 package com.likeflow.thumb.controller;
 
+import com.likeflow.thumb.common.ApiException;
 import com.likeflow.thumb.common.BaseResponse;
 import com.likeflow.thumb.model.vo.BlogVO;
 import com.likeflow.thumb.service.BlogService;
@@ -18,8 +19,8 @@ public class BlogController {
     private final UserService userService;
 
     @GetMapping("/get")
-    public BaseResponse<BlogVO> get(@RequestParam Long blogId, HttpServletRequest request) {
-        return BaseResponse.success(blogService.getBlogVOById(blogId, userService.getLoginUser(request)));
+    public BaseResponse<BlogVO> get(@RequestParam String blogId, HttpServletRequest request) {
+        return BaseResponse.success(blogService.getBlogVOById(ApiException.parseId(blogId), userService.getLoginUser(request)));
     }
 
     @GetMapping("/list")

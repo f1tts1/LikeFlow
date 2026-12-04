@@ -14,8 +14,7 @@ public class UserService {
     private static final String LOGIN_USER = "login_user";
     private final UserMapper userMapper;
 
-    public User login(Long userId, HttpServletRequest request) {
-        ApiException.requirePositiveId(userId);
+    public User login(long userId, HttpServletRequest request) {
         User user = userMapper.selectById(userId);
         HttpSession session = request.getSession(false);
         if (user == null) {

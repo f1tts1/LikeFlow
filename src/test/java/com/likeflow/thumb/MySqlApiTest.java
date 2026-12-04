@@ -17,7 +17,13 @@ import org.springframework.test.context.DynamicPropertySource;
 import javax.sql.DataSource;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.IntFunction;
+import java.util.stream.IntStream;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -87,6 +93,7 @@ class MySqlApiTest {
         expect(get("/blog/get?blogId=999", null), 404, 40400);
         expect(get("/blog/get?blogId=0", null), 400, 40000);
         expect(get("/blog/get?blogId=1.2", null), 400, 40000);
+        expect(get("/blog/get?blogId=0xc9", null), 400, 40000);
         expect(get("/blog/get", null), 400, 40000);
     }
 
@@ -106,6 +113,208 @@ class MySqlApiTest {
         expect(get("/user/login?userId=999", first), 404, 40400);
         assertThat(expect(get("/user/get/login", first), 200, 0).isNull()).isTrue();
         assertState(second, 201, false, 1);
+    }
+
+    @Test
+    void appliesOnlyValidStateTransitions() {
+        runSql("seed");
+        String first = login(101);
+        String second = login(102);
+        for (String action : List.of("do", "undo")) {
+            expect(thumb(action, null, 201), 401, 40100);
+            expect(thumb(action, first, 999), 404, 40400);
+            for (String invalid : List.of("{}", "null", "{", "{\"blogId\":0}", "{\"blogId\":1.2}",
+                    "{\"blogId\":\"1.2\"}", "{\"blogId\":\"9223372036854775808\"}")) {
+                expect(post(action, first, invalid), 400, 40000);
+            }
+        }
+        expect(thumb("undo", first, 201), 409, 40900);
+        assertThat(expect(thumb("do", first, 201), 200, 0).booleanValue()).isTrue();
+        expect(thumb("do", first, 201), 409, 40900);
+        assertState(first, 201, true, 1);
+        assertState(second, 201, false, 1);
+        assertThat(likedUsers(201)).containsExactly(101L);
+        assertReconciled();
+
+        assertThat(expect(thumb("undo", first, 201), 200, 0).booleanValue()).isTrue();
+        expect(thumb("undo", first, 201), 409, 40900);
+        assertState(first, 201, false, 0);
+        assertThat(likedUsers(201)).isEmpty();
+
+        long largeId = 9007199254740993L;
+        expect(thumb("do", first, largeId), 200, 0);
+        assertState(first, largeId, true, 1);
+        expect(post("undo", first, "{\"blogId\":" + largeId + "}"), 200, 0);
+        assertState(first, largeId, false, 0);
+        assertReconciled();
+    }
+
+    @Test
+    void serializesDuplicateRequestsForOneCookie() throws Exception {
+        runSql("seed");
+        String cookie = login(101);
+        for (int round = 0; round < 2; round++) {
+            for (String action : List.of("do", "undo")) {
+                var responses = parallel(32, index -> thumb(action, cookie, 201));
+                assertThat(responses).filteredOn(r -> r.getStatusCode().value() == 200).hasSize(1)
+                        .allSatisfy(r -> assertThat(expect(r, 200, 0).booleanValue()).isTrue());
+                assertThat(responses).filteredOn(r -> r.getStatusCode().value() != 200).hasSize(31)
+                        .allSatisfy(r -> expect(r, 409, 40900));
+                List<Long> expected = action.equals("do") ? List.of(101L) : List.of();
+                assertThat(likedUsers(201)).containsExactlyElementsOf(expected);
+                assertReconciled();
+            }
+        }
+    }
+
+    @Test
+    void reconcilesMixedConcurrentActionsForTheSamePair() throws Exception {
+        runSql("seed");
+        String cookie = login(101);
+        var responses = parallel(32, index -> thumb(index % 2 == 0 ? "do" : "undo", cookie, 201));
+        int expected = 0;
+        for (int index = 0; index < responses.size(); index++) {
+            var response = responses.get(index);
+            if (response.getStatusCode().value() == 200) {
+                assertThat(expect(response, 200, 0).booleanValue()).isTrue();
+                expected += index % 2 == 0 ? 1 : -1;
+            } else {
+                expect(response, 409, 40900);
+            }
+        }
+        assertThat(expected).isBetween(0, 1);
+        assertThat(likedUsers(201)).containsExactlyElementsOf(expected == 1 ? List.of(101L) : List.of());
+        assertReconciled();
+    }
+
+    @Test
+    void preservesEveryUsersLikeOnAHotBlog() throws Exception {
+        runSql("seed");
+        List<Long> users = IntStream.range(300, 332).mapToObj(i -> (long) i).toList();
+        jdbc.batchUpdate("INSERT INTO user (id,username) VALUES (?,?)",
+                users.stream().map(id -> new Object[]{id, "并发用户 " + id}).toList());
+        List<String> cookies = users.stream().map(this::login).toList();
+        assertThat(parallel(32, i -> thumb("do", cookies.get(i), 201)))
+                .allSatisfy(r -> assertThat(expect(r, 200, 0).booleanValue()).isTrue());
+        assertThat(likedUsers(201)).containsExactlyElementsOf(users);
+        assertReconciled();
+
+        assertThat(parallel(16, i -> thumb("undo", cookies.get(2 * i), 201)))
+                .allSatisfy(r -> assertThat(expect(r, 200, 0).booleanValue()).isTrue());
+        assertThat(likedUsers(201)).containsExactlyElementsOf(users.stream().filter(id -> id % 2 == 1).toList());
+        assertReconciled();
+    }
+
+    @Test
+    void rollsBackBothInsertAndDeleteWhenCountUpdateThrows() {
+        runSql("seed");
+        String cookie = login(101);
+        rejectCountUpdates();
+        try {
+            expect(thumb("do", cookie, 201), 500, 50001);
+            assertThat(likedUsers(201)).isEmpty();
+            assertReconciled();
+        } finally {
+            jdbc.execute("DROP TRIGGER reject_count");
+        }
+
+        expect(thumb("do", cookie, 201), 200, 0);
+        Long original = jdbc.queryForObject("SELECT id FROM thumb WHERE userId=101 AND blogId=201", Long.class);
+        assertThat(original).isPositive();
+        rejectCountUpdates();
+        try {
+            expect(thumb("undo", cookie, 201), 500, 50001);
+            assertThat(jdbc.queryForObject("SELECT id FROM thumb WHERE userId=101 AND blogId=201", Long.class))
+                    .isEqualTo(original);
+            assertReconciled();
+        } finally {
+            jdbc.execute("DROP TRIGGER reject_count");
+        }
+        expect(thumb("undo", cookie, 201), 200, 0);
+        assertReconciled();
+    }
+
+    @Test
+    void rollsBackDeleteWhenCountUpdateMatchesZeroRows() {
+        runSql("seed");
+        jdbc.update("INSERT INTO thumb (userId,blogId) VALUES (101,201)");
+        String cookie = login(101);
+        expect(thumb("undo", cookie, 201), 500, 50001);
+        assertThat(likedUsers(201)).containsExactly(101L);
+        assertThat(jdbc.queryForObject("SELECT thumbCount FROM blog WHERE id=201", Integer.class)).isZero();
+    }
+
+    @Test
+    void exitsFailedLockWaitAndCanWriteAfterRelease() throws SQLException {
+        runSql("seed");
+        String cookie = login(101);
+        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
+            connection.setAutoCommit(false);
+            try (var locked = statement.executeQuery("SELECT id FROM blog WHERE id=201 FOR UPDATE")) {
+                assertThat(locked.next()).isTrue();
+                expect(thumb("do", cookie, 201), 500, 50001);
+                assertThat(likedUsers(201)).isEmpty();
+            } finally {
+                connection.rollback();
+            }
+        }
+        expect(thumb("do", cookie, 201), 200, 0);
+        assertThat(likedUsers(201)).containsExactly(101L);
+        assertReconciled();
+    }
+
+    private void rejectCountUpdates() {
+        jdbc.execute("""
+                CREATE TRIGGER reject_count BEFORE UPDATE ON blog FOR EACH ROW
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test count update failure'
+                """);
+    }
+
+    private List<Long> likedUsers(long blogId) {
+        return jdbc.queryForList("SELECT userId FROM thumb WHERE blogId=? ORDER BY userId", Long.class, blogId);
+    }
+
+    private void assertReconciled() {
+        String sql;
+        try {
+            sql = java.nio.file.Files.readString(java.nio.file.Path.of("sql/reconcile.sql"));
+        } catch (java.io.IOException error) {
+            throw new java.io.UncheckedIOException(error);
+        }
+        for (String query : sql.split(";")) {
+            if (!query.isBlank()) {
+                assertThat(jdbc.queryForList(query)).isEmpty();
+            }
+        }
+    }
+
+    private List<ResponseEntity<JsonNode>> parallel(int count, IntFunction<ResponseEntity<JsonNode>> call)
+            throws Exception {
+        var barrier = new CyclicBarrier(count);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var futures = IntStream.range(0, count).mapToObj(index -> pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return call.apply(index);
+            })).toList();
+            var responses = new java.util.ArrayList<ResponseEntity<JsonNode>>();
+            for (var future : futures) {
+                responses.add(future.get(15, TimeUnit.SECONDS));
+            }
+            return responses;
+        }
+    }
+
+    private ResponseEntity<JsonNode> thumb(String action, String cookie, long blogId) {
+        return post(action, cookie, "{\"blogId\":\"" + blogId + "\"}");
+    }
+
+    private ResponseEntity<JsonNode> post(String action, String cookie, String payload) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        if (cookie != null) {
+            headers.set(HttpHeaders.COOKIE, cookie);
+        }
+        return http.exchange("/api/thumb/" + action, HttpMethod.POST, new HttpEntity<>(payload, headers), JsonNode.class);
     }
 
     private void runSql(String name) {
