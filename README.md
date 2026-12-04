@@ -1,5 +1,67 @@
 # LikeFlow
 
-LikeFlow 是使用 MySQL 的单机点赞服务。需要 JDK 21 和 MySQL 8.4，Maven Wrapper 固定为 3.9.9。
+LikeFlow 使用 MySQL 保存点赞明细和博客计数，使用 JVM 内的 HTTP Session 保存演示登录态。运行需要 Java 21 和 MySQL 8.4，构建使用仓库内的 Maven Wrapper 3.9.9。按已有用户 ID 登录仅用于受控演示，应用默认监听回环地址。
 
-建一个空 schema，以该 schema 为当前库执行 `sql/create_table.sql`。`sql/seed.sql` 在空表中建立两名演示用户和两篇博客。配置 `LIKEFLOW_DB_URL`、`LIKEFLOW_DB_USER`、`LIKEFLOW_DB_PASSWORD`，用 `./mvnw verify` 构建，再用 `java -jar target/likeflow-1.0.0.jar` 启动。默认监听 `127.0.0.1:9199`，以 `GET /api/index` 检查 HTTP 就绪，以 `GET /api/blog/list` 检查数据库读取。按 ID 登录仅用于受控环境演示。
+## 从空库运行
+
+使用现有的 MySQL 8.4 实例，或设置 `MYSQL_ROOT_PASSWORD` 后运行 `docker compose up -d --wait`，在本机 33316 启动 MySQL 8.4.13。以管理员连接 MySQL，创建 schema 和应用账号。以下密码占位符需替换为实际值。
+
+```sql
+CREATE DATABASE likeflow CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sh
+mysql -h127.0.0.1 -P33316 -uroot -p likeflow < sql/create_table.sql
+mysql -h127.0.0.1 -P33316 -uroot -p likeflow < sql/seed.sql
+```
+
+执行建表后，以管理员授予应用运行所需权限。
+
+```sql
+CREATE USER 'likeflow'@'%' IDENTIFIED BY '<应用密码>';
+GRANT SELECT ON likeflow.* TO 'likeflow'@'%';
+GRANT UPDATE ON likeflow.blog TO 'likeflow'@'%';
+GRANT INSERT, DELETE ON likeflow.thumb TO 'likeflow'@'%';
+```
+
+种子脚本在新库中执行一次。它创建用户 `101`、`102` 和博客 `201`、`9007199254740993`。部署到现有环境时，按实际连接来源限制数据库账号的 host。
+
+```sh
+export LIKEFLOW_TEST_SERVER=jdbc:mysql://127.0.0.1:33316
+export LIKEFLOW_TEST_USER=root
+export LIKEFLOW_TEST_PASSWORD="$MYSQL_ROOT_PASSWORD"
+./mvnw verify
+
+export LIKEFLOW_DB_URL=jdbc:mysql://127.0.0.1:33316/likeflow
+export LIKEFLOW_DB_USER=likeflow
+# 在当前 shell 安全设置并导出 LIKEFLOW_DB_PASSWORD。
+java -jar target/likeflow-1.0.0.jar
+```
+
+`verify` 用独立 MySQL 连接创建随机命名的测试 schema，再在该 schema 运行真实 HTTP、并发和回滚测试。测试账号需要建删测试库、建表和建触发器权限，请使用隔离实例。运行 Jar 的账号只需上述数据权限。其他环境变量见 [.env.example](.env.example)。
+
+另开终端运行 `curl -fsS http://127.0.0.1:9199/api/index` 检查进程，用 `python3 scripts/smoke.py` 在演示库验证登录、读、点、撤。用 `--phase before-restart` 留下一条赞，重启 Jar 后用 `--phase after-restart` 重新登录、验证该赞仍在并取消。用 `mysql -h127.0.0.1 -P33316 -uroot -p -N likeflow < sql/reconcile.sql` 对账，预期零行。
+
+## HTTP 接口
+
+| 方法和路径 | 请求参数或 JSON | 成功数据 |
+| --- | --- | --- |
+| GET /api/index | | 纯文本 `hello world` |
+| GET /api/user/login | `userId` | `{id,username}`，浏览器保存 Cookie |
+| GET /api/user/get/login | Cookie 可选 | 用户对象或 `null` |
+| GET /api/blog/list | Cookie 可选 | 博客数组 |
+| GET /api/blog/get | `blogId`，Cookie 可选 | 博客对象 |
+| POST /api/thumb/do | `{"blogId":"201"}`，Cookie 必需 | `true` |
+| POST /api/thumb/undo | `{"blogId":"201"}`，Cookie 必需 | `true` |
+
+JSON 响应包含 `code`、`data`、`message`，成功业务码为 `0`。ID 返回字符串，`thumbCount` 返回整数。博客的 `hasThumb` 在匿名时为 `null`，登录时为布尔值。无效请求返回 `400/40000`，未登录写入为 `401/40100`，用户或博客不存在为 `404/40400`，已赞或尚未点赞为 `409/40900`，事务失败为 `500/50001`。失败响应的 `data` 为 `null`。未知 ID 登录会清除当前会话的演示身份。浏览器客户端可通过同源代理访问 /api。
+
+## 复测性能
+
+另建一座空的 `likeflow_bench_*` schema，将 Jar 的 JDBC URL 指到该库并单独启动。用专用测试实例执行：
+
+```sh
+python3 scripts/benchmark.py --db likeflow_bench_local --mysql-user root
+```
+
+MySQL CLI 可通过独立的客户端凭据配置读取密码。脚本创建 1000 用户/100 博客，预登录，使用种子 42，在纯读、有效写、混合流量下分别比较均匀分布与单博客热点。每组重置关系并在结束后对账。默认并发 1、8、32，热身 30 秒、测量 120 秒、每档 3 轮。通过 `--warmup`、`--seconds`、`--rounds`、`--concurrency` 调整复测时长和并发。每轮输出 JSON，包含读写 RPS、延迟、状态核验和 MySQL 全局计数器差值。测量时使用独立实例以免其他连接污染差值。

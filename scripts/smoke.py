@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Check the deployed Jar over HTTP using the documented demo seed."""
+import argparse
+from contextlib import closing
+from http.client import HTTPConnection
+import json
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=9199)
+    parser.add_argument("--phase", choices=["cycle", "before-restart", "after-restart"], default="cycle")
+    args = parser.parse_args()
+    with closing(HTTPConnection("127.0.0.1", args.port, timeout=10)) as connection:
+        def call(path, *, cookie=None, blog=None, status=200, code=0):
+            headers = {"Cookie": cookie} if cookie else {}
+            method, payload = "GET", None
+            if blog is not None:
+                method, payload = "POST", json.dumps({"blogId": blog})
+                headers["Content-Type"] = "application/json"
+            connection.request(method, "/api" + path, payload, headers)
+            response = connection.getresponse()
+            body = response.read()
+            assert response.status == status, (path, response.status, body)
+            if path == "/index":
+                assert body == b"hello world"
+                return None, None
+            envelope = json.loads(body)
+            assert envelope["code"] == code, (path, envelope)
+            return envelope["data"], response.getheader("Set-Cookie")
+
+        def login(user):
+            data, cookie = call(f"/user/login?userId={user}")
+            assert data["id"] == str(user)
+            return cookie.split(";", 1)[0]
+
+        def state(cookie, liked, count):
+            detail, _ = call("/blog/get?blogId=201", cookie=cookie)
+            blogs, _ = call("/blog/list", cookie=cookie)
+            assert detail in blogs
+            assert detail["hasThumb"] is liked and detail["thumbCount"] == count
+
+        call("/index")
+        assert call("/user/get/login")[0] is None
+        count = 1 if args.phase == "after-restart" else 0
+        state(None, None, count)
+        first = login(101)
+        assert call("/user/get/login", cookie=first)[0]["id"] == "101"
+        state(first, bool(count), count)
+        if args.phase != "after-restart":
+            assert call("/thumb/do", cookie=first, blog="201")[0] is True
+        state(first, True, 1)
+        state(login(102), False, 1)
+        call("/thumb/do", cookie=first, blog="201", status=409, code=40900)
+        if args.phase != "before-restart":
+            assert call("/thumb/undo", cookie=first, blog="201")[0] is True
+            state(first, False, 0)
+            call("/thumb/undo", cookie=first, blog="201", status=409, code=40900)
+    print("HTTP smoke passed:", args.phase)
+
+
+if __name__ == "__main__":
+    main()
