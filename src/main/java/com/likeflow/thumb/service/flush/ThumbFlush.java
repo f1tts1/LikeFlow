@@ -5,6 +5,7 @@ import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.context.annotation.Profile;
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -15,6 +16,8 @@ import redis.clients.jedis.Jedis;
 import redis.clients.jedis.exceptions.JedisException;
 import redis.clients.jedis.params.ScanParams;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -30,6 +33,8 @@ class ThumbFlush implements ApplicationRunner {
     private volatile boolean running;
     private boolean retrying;
     private boolean recovering = true;
+    private long retryAt;
+    private long nextReport;
 
     ThumbFlush(ThumbState state, FlushSettings settings, JdbcTemplate jdbc, PlatformTransactionManager manager) {
         this.state = state;
@@ -45,6 +50,7 @@ class ThumbFlush implements ApplicationRunner {
             initialize();
             return;
         }
+        verifyMySqlDurability();
         state.redis(jedis -> {
             state.verifyRedis(jedis);
             validateWatermarks(jedis);
@@ -58,6 +64,7 @@ class ThumbFlush implements ApplicationRunner {
         if (settings.writes()) {
             throw new IllegalStateException("Close the write gate before initialization");
         }
+        verifyMySqlDurability();
         var snapshot = new TransactionTemplate(transactions.getTransactionManager());
         snapshot.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         snapshot.executeWithoutResult(status -> {
@@ -131,6 +138,15 @@ class ThumbFlush implements ApplicationRunner {
         }
     }
 
+    private void verifyMySqlDurability() {
+        int flush = jdbc.queryForObject("SELECT @@GLOBAL.innodb_flush_log_at_trx_commit", Integer.class);
+        boolean unsafeBinlog = jdbc.queryForObject("SELECT @@GLOBAL.log_bin AND @@GLOBAL.sync_binlog <> 1",
+                Boolean.class);
+        if (flush != 1 || unsafeBinlog) {
+            throw new IllegalStateException("S3 requires durable MySQL commits");
+        }
+    }
+
     private long lastCommitted() {
         return jdbc.queryForObject("SELECT COALESCE(MAX(seq), -1) FROM thumb_flush_slice WHERE epoch = ?",
                 Long.class, settings.epoch());
@@ -159,7 +175,7 @@ class ThumbFlush implements ApplicationRunner {
 
     @Scheduled(fixedDelay = 100)
     void tick() {
-        if (!running) {
+        if (!running || System.currentTimeMillis() < retryAt) {
             return;
         }
         try {
@@ -172,16 +188,41 @@ class ThumbFlush implements ApplicationRunner {
                 retrying = false;
                 log.info("S3 flush retries recovered");
             }
+            reportBacklog();
         } catch (JedisException | DataAccessException error) {
             if (!retrying) {
                 log.warn("S3 queue head retained for retry", error);
             }
             retrying = true;
-        } catch (IllegalStateException error) {
+            retryAt = System.currentTimeMillis() + 1000;
+        } catch (IllegalStateException | IllegalArgumentException error) {
             state.stopWrites();
             running = false;
             log.error("S3 recovery requires inspection; write gate closed", error);
         }
+    }
+
+    private void reportBacklog() {
+        long now = System.currentTimeMillis();
+        if (now < nextReport) {
+            return;
+        }
+        nextReport = now + 5000;
+        state.redis(jedis -> {
+            String head = jedis.lindex(state.key("sealed"), 0);
+            var meta = jedis.hmget(state.key("meta"), "active", "first");
+            long sealed = jedis.llen(state.key("sealed"));
+            long activePairs = jedis.hlen(state.key("delta:" + meta.getFirst()));
+            long first = head != null ? parse(head).first()
+                    : meta.getLast() == null ? now : Long.parseLong(meta.getLast());
+            long age = Math.max(now - first, 0);
+            if (age >= settings.maxAgeMillis() || sealed >= settings.maxSealed()) {
+                log.warn("S3 backlog at admission limit sealed={} activePairs={} oldestMs={}", sealed, activePairs, age);
+            } else {
+                log.debug("s3 backlog sealed={} activePairs={} oldestMs={}", sealed, activePairs, age);
+            }
+            return null;
+        });
     }
 
     private boolean flushOne(boolean force) {
@@ -222,7 +263,10 @@ class ThumbFlush implements ApplicationRunner {
     }
 
     private Slice parse(String head) {
-        String[] fields = head.split(":");
+        String[] fields = head.split(":", -1);
+        if (fields.length != 3) {
+            throw new IllegalStateException("Invalid S3 sealed header " + head);
+        }
         long seq = Long.parseLong(fields[0]);
         long first = Long.parseLong(fields[1]);
         int size = Integer.parseInt(fields[2]);
@@ -242,24 +286,31 @@ class ThumbFlush implements ApplicationRunner {
         }
         jdbc.update("INSERT INTO thumb_flush_slice(epoch, seq) VALUES (?, ?)", settings.epoch(), slice.seq());
         Map<Long, Integer> blogs = new TreeMap<>();
-        int added = 0;
-        int removed = 0;
+        var inserts = new ArrayList<Long>();
+        var deletes = new ArrayList<Long>();
         for (var entry : new TreeMap<>(slice.deltas()).entrySet()) {
-            String[] pair = entry.getKey().split(":");
+            String[] pair = entry.getKey().split(":", -1);
+            if (pair.length != 2) {
+                throw new IllegalStateException("Invalid S3 relationship");
+            }
             long user = Long.parseLong(pair[0]);
             long blog = Long.parseLong(pair[1]);
             int change = Integer.parseInt(entry.getValue());
-            if (change == 1) {
-                requireOne(jdbc.update("INSERT INTO thumb(userId, blogId) VALUES (?, ?)", user, blog));
-                added++;
-            } else if (change == -1) {
-                requireOne(jdbc.update("DELETE FROM thumb WHERE userId = ? AND blogId = ?", user, blog));
-                removed++;
-            } else {
-                throw new IllegalStateException("Unexpected S3 delta " + change);
+            if (user <= 0 || blog <= 0 || (change != 1 && change != -1)) {
+                throw new IllegalStateException("Invalid S3 relationship delta");
             }
+            List<Long> parameters = change == 1 ? inserts : deletes;
+            parameters.add(user);
+            parameters.add(blog);
             blogs.merge(blog, change, Integer::sum);
         }
+        int added;
+        try {
+            added = changeDetails("INSERT INTO thumb(userId, blogId) VALUES ", inserts, "");
+        } catch (DuplicateKeyException error) {
+            throw new IllegalStateException("S3 addition already exists in MySQL", error);
+        }
+        int removed = changeDetails("DELETE FROM thumb WHERE (userId, blogId) IN (", deletes, ")");
         int updated = 0;
         for (var blog : blogs.entrySet()) {
             int change = blog.getValue();
@@ -275,6 +326,19 @@ class ThumbFlush implements ApplicationRunner {
                 UPDATE thumb_flush_slice SET inserted = ?, deleted = ?, blogs_updated = ?,
                 committed_at = CURRENT_TIMESTAMP(6) WHERE epoch = ? AND seq = ?
                 """, added, removed, updated, settings.epoch(), slice.seq()));
+    }
+
+    private int changeDetails(String prefix, List<Long> pairs, String suffix) {
+        int count = pairs.size() / 2;
+        if (count == 0) {
+            return 0;
+        }
+        String tuples = String.join(",", Collections.nCopies(count, "(?, ?)"));
+        int changed = jdbc.update(prefix + tuples + suffix, pairs.toArray());
+        if (changed != count) {
+            throw new IllegalStateException("S3 expected " + count + " changed records, got " + changed);
+        }
+        return changed;
     }
 
     private static void requireOne(int rows) {

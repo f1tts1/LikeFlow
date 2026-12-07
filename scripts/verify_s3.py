@@ -36,6 +36,7 @@ class Deployment:
                         LIKEFLOW_SESSION_NAMESPACE=f"likeflow:test-session:{self.schema}",
                         LIKEFLOW_PORT=str(args.port),
                         LIKEFLOW_S3_SLICE_MILLIS=str(args.slice_millis))
+        self.env["SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT"] = "2500"
         self.process = None
 
     def compose(self, *command, **options):
@@ -260,6 +261,120 @@ def verify(deploy):
         say("Rollback v2 preserved both accepted relationships and original cookies")
 
 
+def verify_clock_and_late_request(deploy):
+    prefix = deploy.prefix + "clock:"
+    script = (ROOT / "src/main/resources/redis/thumb.lua").read_text()
+    assert "local time = redis.call('TIME')" in script
+    script = script.replace("local time = redis.call('TIME')",
+                            "local time = {ARGV[#ARGV], '0'}", 1)
+    # 23:59:59 UTC followed by midnight, then another midnight and a clock rollback.
+    before_midnight = 1796687999
+    assert deploy.redis("HSET", prefix + "meta", "active", "1", "cleaned", "0") == 2
+
+    def run(op, seconds, *arguments):
+        return deploy.redis("EVAL", script, "1", prefix, op, "512", "32", *arguments, str(seconds))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        import threading
+        observed, release = threading.Event(), threading.Event()
+
+        def late_request():
+            assert deploy.redis("HGET", prefix + "meta", "active") == "1"
+            observed.set()
+            assert release.wait(5)
+            return run("write", before_midnight + 1, "101", "201", "-1", "30000")
+
+        assert run("write", before_midnight, "101", "201", "1", "30000")[0] == "1"
+        late = pool.submit(late_request)
+        assert observed.wait(5)
+        assert run("seal", before_midnight + 1, "timed", "1000") == 1
+        release.set()
+        assert late.result()[0] == "2"
+    assert deploy.redis("HGETALL", prefix + "delta:1") == {"101:201": "1"}
+    assert deploy.redis("HGETALL", prefix + "delta:2") == {"101:201": "-1"}
+    assert run("seal", before_midnight + 86401, "force", "1000") == 1
+    # A shortened age limit deliberately prevents writing over a day-old backlog.
+    assert run("write", before_midnight + 86401, "101", "201", "1", "30000") == 0
+    assert run("clean", before_midnight + 86401,
+               deploy.redis("LINDEX", prefix + "sealed", "0")) == 1
+    assert run("clean", before_midnight + 86401,
+               deploy.redis("LINDEX", prefix + "sealed", "0")) == 1
+    assert run("write", before_midnight - 60, "101", "201", "1", "30000")[0] == "3"
+    print("Redis Lua sealed at midnight/minute boundary and kept monotonic sequence across dates and rollback",
+          flush=True)
+
+
+def verify_faults(deploy):
+    deploy.env.update(LIKEFLOW_S3_MAX_PAIRS="2", LIKEFLOW_S3_MAX_SEALED="3")
+    deploy.provision()
+    deploy.sql((ROOT / "sql/seed.sql").read_text())
+    deploy.app(init=True)
+    deploy.app(writes=True)
+    first, second = deploy.login(101), deploy.login(102)
+    deploy.ready_cookie = first
+    until(lambda: deploy.http("/blog/get?blogId=201", first, allowed=(200, 503))[0] == 200)
+    verify_clock_and_late_request(deploy)
+    script = (ROOT / "src/main/resources/redis/thumb.lua").read_text()
+
+    def force_seal():
+        # The test is the extra rotation trigger, not a second writer.
+        assert deploy.redis("EVAL", script, "1", deploy.prefix, "seal", "2", "3", "force", "10000") == 1
+
+    assert deploy.redis("ACL", "SETUSER", "default", "-unlink") == "OK"
+    try:
+        for like in (True, False, True):
+            deploy.change(first, 201, like)
+            force_seal()
+        assert deploy.state(first, 201, True) in (0, 1)
+        assert deploy.redis("LLEN", deploy.prefix + "sealed") == 3
+        assert deploy.change(second, LARGE, True, 503) == (503, 50300)
+        assert deploy.state(second, LARGE, False) == 0
+        # Hold the failed cleanup for the agreed consumer fault window.
+        time.sleep(30)
+        assert deploy.sql(f"SELECT COUNT(*) FROM thumb_flush_slice WHERE epoch='{deploy.epoch}' AND seq>0") == "1"
+        deploy.stop(crash=True)
+    finally:
+        assert deploy.redis("ACL", "SETUSER", "default", "+unlink") == "OK"
+    start = time.monotonic()
+    deploy.app(writes=True)
+    until(deploy.drained, 60)
+    deploy.reconcile({(101, 201)})
+    assert deploy.sql(f"SELECT inserted,deleted FROM thumb_flush_slice WHERE epoch='{deploy.epoch}' "
+                      "AND seq>0 ORDER BY seq") == "1\t0\n0\t1\n1\t0"
+    print(f"Three ordered slices and capacity rejection passed, catch-up {time.monotonic() - start:.3f}s", flush=True)
+
+    deploy.change(second, LARGE, True)
+    deploy.compose("kill", "-s", "SIGKILL", "redis", capture_output=True)
+    deploy.compose("up", "-d", "--wait", "redis", capture_output=True)
+    until(deploy.drained)
+    deploy.reconcile({(101, 201), (102, LARGE)})
+    assert deploy.state(second, LARGE, True) == 1
+    print("Redis SIGKILL and AOF recovery preserved accepted work and the existing cookie", flush=True)
+
+    deploy.change(first, LARGE, True)
+    deploy.compose("stop", "-t", "0", "mysql", capture_output=True)
+    try:
+        assert deploy.change(second, 201, True, 503) == (503, 50300)
+    finally:
+        deploy.compose("up", "-d", "--wait", "mysql", capture_output=True)
+    until(deploy.drained, 60)
+    deploy.reconcile({(101, 201), (101, LARGE), (102, LARGE)})
+    print("MySQL outage rejected unverifiable writes and recovered pending work", flush=True)
+
+    assert deploy.redis("ACL", "SETUSER", "default", "-waitaof") == "OK"
+    try:
+        assert deploy.change(second, 201, True, 503) == (503, 50301)
+        assert deploy.state(second, 201, True) == 1
+        assert deploy.change(first, 201, False, 503) == (503, 50300)
+    finally:
+        assert deploy.redis("ACL", "SETUSER", "default", "+waitaof") == "OK"
+    deploy.stop()
+    deploy.app(writes=False)
+    until(deploy.drained)
+    deploy.reconcile({(101, 201), (101, LARGE), (102, 201), (102, LARGE)})
+    print("Unknown durability result closed the gate and replay preserved the executed transition", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, help="dedicated likeflow-s3-* Compose project")
@@ -267,6 +382,7 @@ def main():
     parser.add_argument("--baseline", type=Path, help="clean v2.0.0 Jar for cookie migration and rollback")
     parser.add_argument("--port", type=int, default=19237)
     parser.add_argument("--slice-millis", type=int, default=10000)
+    parser.add_argument("--faults", action="store_true")
     parser.add_argument("--logs", type=Path, required=True)
     args = parser.parse_args()
     if not args.project.startswith("likeflow-s3-"):
@@ -275,7 +391,7 @@ def main():
     deploy = Deployment(args)
     print(f"Verifying epoch {deploy.epoch} against schema {deploy.schema}", flush=True)
     try:
-        verify(deploy)
+        (verify_faults if args.faults else verify)(deploy)
     finally:
         deploy.stop()
 
