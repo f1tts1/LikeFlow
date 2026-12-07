@@ -14,7 +14,7 @@ services:
       retries: 30
   redis:
     image: redis:7.4.12-alpine
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always", "--no-appendfsync-on-rewrite", "no", "--maxmemory", "${LIKEFLOW_REDIS_MAXMEMORY:-256mb}", "--maxmemory-policy", "noeviction"]
     ports:
       - "127.0.0.1:${LIKEFLOW_REDIS_PORT:-36379}:6379"
     volumes:

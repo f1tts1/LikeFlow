@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Verify the deployed S3 Jar against a dedicated Compose project and fresh schema."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+LARGE = 9007199254740993
+
+
+def until(check, seconds=25):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(.05)
+    raise AssertionError(f"Timed out waiting for {check.__name__}")
+
+
+class Deployment:
+    def __init__(self, args):
+        self.args = args
+        self.epoch = str(uuid.uuid4())
+        self.schema = "likeflow_test_" + self.epoch.replace("-", "")
+        self.prefix = "likeflow:s3:" + self.epoch + ":"
+        self.env = dict(os.environ, LIKEFLOW_S3_EPOCH=self.epoch,
+                        LIKEFLOW_DB_URL=f"jdbc:mysql://127.0.0.1:{os.environ['LIKEFLOW_MYSQL_PORT']}/{self.schema}",
+                        LIKEFLOW_DB_USER=self.schema[:30], LIKEFLOW_DB_PASSWORD=uuid.uuid4().hex,
+                        LIKEFLOW_SESSION_NAMESPACE=f"likeflow:test-session:{self.schema}",
+                        LIKEFLOW_PORT=str(args.port),
+                        LIKEFLOW_S3_SLICE_MILLIS=str(args.slice_millis))
+        self.process = None
+
+    def compose(self, *command, **options):
+        return subprocess.run(["docker", "compose", "-p", self.args.project, *command],
+                              cwd=ROOT, text=True, check=True, **options)
+
+    def sql(self, query, schema=True):
+        command = ["exec", "-T", "mysql", "sh", "-c",
+                   'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -NB "$@"', "mysql"]
+        if schema:
+            command.append(self.schema)
+        return self.compose(*command, input=query, capture_output=True).stdout.strip()
+
+    @property
+    def mysql_lock_command(self):
+        return ["docker", "compose", "-p", self.args.project, "exec", "-T", "mysql", "sh", "-c",
+                'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -NB --unbuffered "$@"',
+                "mysql", self.schema]
+
+    def redis(self, *command):
+        response = self.compose("exec", "-T", "redis", "redis-cli", "--json", *command,
+                                capture_output=True).stdout
+        return json.loads(response)
+
+    def provision(self):
+        user, secret = self.env["LIKEFLOW_DB_USER"], self.env["LIKEFLOW_DB_PASSWORD"]
+        self.sql(f"CREATE DATABASE {self.schema}; CREATE USER '{user}'@'%' IDENTIFIED BY '{secret}';"
+                 f"GRANT SELECT, INSERT, UPDATE, DELETE ON {self.schema}.* TO '{user}'@'%';", schema=False)
+        ddl = (ROOT / "sql/create_table.sql").read_text()
+        self.sql(ddl)
+        self.sql(ddl)
+
+    def app(self, jar=None, *, writes=False, init=False):
+        assert self.process is None
+        env = dict(self.env, LIKEFLOW_S3_WRITES=str(writes).lower())
+        java = str(Path(env["JAVA_HOME"]) / "bin/java") if "JAVA_HOME" in env else "java"
+        command = [java, "-jar", str(jar or self.args.jar)]
+        logfile = self.args.logs / ("init.log" if init else "app.log")
+        if init:
+            command += ["--spring.main.web-application-type=none", "--likeflow.s3.action=initialize"]
+        with logfile.open("a") as log:
+            if init:
+                subprocess.run(command, env=env, check=True, stdout=log, stderr=subprocess.STDOUT, timeout=40)
+                return
+            self.process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+
+        def ready():
+            if self.process.poll() is not None:
+                raise AssertionError(f"Jar exited with {self.process.returncode}. See {logfile}")
+            try:
+                self.http("/blog/list")
+                return True
+            except (OSError, AssertionError):
+                return False
+
+        until(ready)
+        if jar is None:
+            # The servlet binds before ApplicationRunner drains the previous process's work.
+            cookie = getattr(self, "ready_cookie", None)
+            if cookie:
+                until(lambda: self.http("/blog/get?blogId=201", cookie, allowed=(200, 503))[0] == 200)
+
+    def stop(self, crash=False):
+        if self.process is not None:
+            if self.process.poll() is None:
+                if crash:
+                    self.process.kill()
+                else:
+                    self.process.terminate()
+            self.process.wait(timeout=35)
+            self.process = None
+
+    def http(self, path, cookie=None, blog=None, allowed=(200,)):
+        headers = {"Cookie": cookie} if cookie else {}
+        if blog is not None:
+            headers["Content-Type"] = "application/json"
+        body = json.dumps({"blogId": str(blog)}) if blog is not None else None
+        with closing(HTTPConnection("127.0.0.1", self.args.port, timeout=5)) as conn:
+            conn.request("GET" if blog is None else "POST", "/api" + path, body, headers)
+            reply = conn.getresponse()
+            response = json.loads(reply.read())
+            assert reply.status in allowed, (path, reply.status, response)
+            return reply.status, response, reply.getheader("Set-Cookie")
+
+    def login(self, user):
+        _, result, header = self.http(f"/user/login?userId={user}")
+        assert result["data"]["id"] == str(user)
+        return header.split(";", 1)[0]
+
+    def change(self, cookie, blog, like, expected=200):
+        status, result, _ = self.http("/thumb/do" if like else "/thumb/undo", cookie, blog,
+                                      allowed=(200, 409, 503, 404))
+        if expected is not None:
+            assert status == expected, result
+            if expected == 200:
+                assert result["data"] is True
+        return status, result["code"]
+
+    def state(self, cookie, blog, liked):
+        detail = self.http(f"/blog/get?blogId={blog}", cookie)[1]["data"]
+        listing = self.http("/blog/list", cookie)[1]["data"]
+        assert detail["id"] == str(blog)
+        assert detail["hasThumb"] is liked
+        assert next(row for row in listing if row["id"] == str(blog))["hasThumb"] is liked
+        return detail["thumbCount"]
+
+    def drained(self):
+        return self.redis("LLEN", self.prefix + "sealed") == 0 and not self.redis(
+            "HEXISTS", self.prefix + "meta", "first")
+
+    def reconcile(self, expected):
+        actual = {tuple(map(int, line.split())) for line in self.sql("SELECT userId,blogId FROM thumb").splitlines()}
+        users = self.redis("KEYS", self.prefix + "user:*")  # Small, isolated test data.
+        realtime = {(int(key.rsplit(":", 1)[1]), int(blog)) for key in users
+                    for blog, value in self.redis("HGETALL", key).items() if value == "1"}
+        assert all(value == "1" for key in users for value in self.redis("HVALS", key))
+        assert actual == expected == realtime, (expected, realtime, actual)
+        counts = {int(blog): int(count) for blog, count in
+                  (row.split() for row in self.sql("SELECT id,thumbCount FROM blog").splitlines())}
+        assert counts == {blog: sum(pair[1] == blog for pair in expected) for blog in counts}
+        assert self.sql((ROOT / "sql/reconcile.sql").read_text()) == ""
+
+
+def crash_at_commit_boundaries(deploy, cookie, expected):
+    deploy.stop()
+    deploy.app(writes=True)
+    with subprocess.Popen(deploy.mysql_lock_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as lock:
+        lock.stdin.write("START TRANSACTION; SELECT id FROM blog WHERE id=201 FOR UPDATE;\n"
+                         "SELECT CONNECTION_ID(); SELECT SLEEP(60);\n")
+        lock.stdin.flush()
+        assert lock.stdout.readline().strip() == "201"
+        connection = int(lock.stdout.readline())
+        try:
+            deploy.change(cookie, 201, True)
+
+            def waiting_to_update():
+                return bool(deploy.sql("SELECT waiting_pid FROM sys.innodb_lock_waits "
+                                       "WHERE waiting_query LIKE 'UPDATE blog SET thumbCount%'", schema=False))
+
+            until(waiting_to_update)
+            assert deploy.sql("SELECT COUNT(*) FROM thumb WHERE blogId=201") == "0"
+            deploy.stop(crash=True)
+        finally:
+            deploy.sql(f"KILL CONNECTION {connection}", schema=False)
+
+    assert deploy.redis("ACL", "SETUSER", "default", "-unlink") == "OK"
+    try:
+        # Starting in maintenance replays the immutable head immediately.
+        deploy.ready_cookie = None
+        deploy.app(writes=False)
+
+        def committed_without_cleanup():
+            return deploy.sql("SELECT COUNT(*) FROM thumb WHERE blogId=201") == "1" and (
+                deploy.redis("LLEN", deploy.prefix + "sealed") == 1)
+
+        until(committed_without_cleanup)
+        deploy.stop(crash=True)
+    finally:
+        assert deploy.redis("ACL", "SETUSER", "default", "+unlink") == "OK"
+    deploy.ready_cookie = cookie
+    deploy.app(writes=False)
+    until(deploy.drained)
+    deploy.reconcile(expected | {(102, 201)})
+    assert deploy.sql(f"SELECT SUM(inserted) FROM thumb_flush_slice WHERE epoch='{deploy.epoch}'") == "2"
+    print("Precommit rollback and postcommit crash before cleanup replayed without a duplicate", flush=True)
+
+
+def verify(deploy):
+    def say(message):
+        print(message, flush=True)
+
+    deploy.provision()
+    deploy.sql((ROOT / "sql/seed.sql").read_text())
+    if deploy.args.baseline:
+        deploy.app(deploy.args.baseline)
+        first = deploy.login(101)
+        second = deploy.login(102)
+        deploy.change(first, LARGE, True)
+        assert deploy.state(second, LARGE, False) == 1
+        deploy.stop()
+    else:
+        deploy.sql(f"INSERT INTO thumb(userId,blogId) VALUES(101,{LARGE});"
+                   f"UPDATE blog SET thumbCount=1 WHERE id={LARGE};")
+
+    deploy.app(init=True)
+    deploy.reconcile({(101, LARGE)})
+    deploy.app(writes=True)
+    if not deploy.args.baseline:
+        first, second = deploy.login(101), deploy.login(102)
+    until(lambda: deploy.http(f"/blog/get?blogId={LARGE}", first, allowed=(200, 503))[0] == 200)
+    assert deploy.state(first, LARGE, True) == 1
+    assert deploy.state(second, LARGE, False) == 1
+    assert deploy.state(None, LARGE, None) == 1
+    assert deploy.change(first, 12345, True, 404) == (404, 40400)
+    say("Migration preserved stored relationship, large ID, counts and two independent sessions")
+
+    deploy.ready_cookie = first
+    for like in (True, False):
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            responses = list(pool.map(lambda _: deploy.change(second, 201, like, None), range(12)))
+        assert responses.count((200, 0)) == 1 and responses.count((409, 40900)) == 11, responses
+        assert deploy.state(second, 201, like) == 0
+    deploy.change(second, LARGE, True)
+    deploy.stop(crash=True)
+    deploy.app(writes=False)
+    until(deploy.drained)
+    deploy.reconcile({(101, LARGE), (102, LARGE)})
+    deploy.change(second, 201, True, 503)
+    assert deploy.state(first, LARGE, True) == deploy.state(second, LARGE, True) == 2
+    say("Concurrent duplicate transitions, active-slice recovery and maintenance gate passed")
+
+    crash_at_commit_boundaries(deploy, second, {(101, LARGE), (102, LARGE)})
+
+    if deploy.args.baseline:
+        deploy.stop()
+        deploy.app(deploy.args.baseline)
+        assert deploy.state(first, LARGE, True) == deploy.state(second, LARGE, True) == 2
+        deploy.change(second, LARGE, False)
+        assert deploy.state(first, LARGE, True) == 1
+        assert not deploy.sql((ROOT / "sql/reconcile.sql").read_text())
+        say("Rollback v2 preserved both accepted relationships and original cookies")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", required=True, help="dedicated likeflow-s3-* Compose project")
+    parser.add_argument("--jar", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path, help="clean v2.0.0 Jar for cookie migration and rollback")
+    parser.add_argument("--port", type=int, default=19237)
+    parser.add_argument("--slice-millis", type=int, default=10000)
+    parser.add_argument("--logs", type=Path, required=True)
+    args = parser.parse_args()
+    if not args.project.startswith("likeflow-s3-"):
+        parser.error("use an isolated likeflow-s3-* project")
+    args.logs.mkdir(parents=True, exist_ok=True)
+    deploy = Deployment(args)
+    print(f"Verifying epoch {deploy.epoch} against schema {deploy.schema}", flush=True)
+    try:
+        verify(deploy)
+    finally:
+        deploy.stop()
+
+
+if __name__ == "__main__":
+    main()

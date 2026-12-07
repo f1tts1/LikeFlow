@@ -43,6 +43,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 
+@org.springframework.test.context.ActiveProfiles("s2-regression")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class MySqlApiTest {
     private static final String SCHEMA = "likeflow_test_" + UUID.randomUUID().toString().replace("-", "");

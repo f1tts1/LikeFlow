@@ -8,6 +8,9 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 @SpringBootApplication
 public class LikeFlowApplication {
     public static void main(String[] args) {
-        SpringApplication.run(LikeFlowApplication.class, args);
+        var context = SpringApplication.run(LikeFlowApplication.class, args);
+        if ("initialize".equals(context.getEnvironment().getProperty("likeflow.s3.action"))) {
+            context.close();
+        }
     }
 }

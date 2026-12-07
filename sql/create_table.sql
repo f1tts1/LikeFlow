@@ -22,3 +22,13 @@ CREATE TABLE IF NOT EXISTS thumb (
     createTime DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY idx_userId_blogId (userId, blogId)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS thumb_flush_slice (
+    epoch CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    seq BIGINT NOT NULL,
+    inserted INT NOT NULL DEFAULT 0,
+    deleted INT NOT NULL DEFAULT 0,
+    blogs_updated INT NOT NULL DEFAULT 0,
+    committed_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (epoch, seq)
+) ENGINE=InnoDB;

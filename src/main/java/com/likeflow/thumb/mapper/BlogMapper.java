@@ -6,6 +6,9 @@ import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 public interface BlogMapper extends BaseMapper<Blog> {
+    @Select("SELECT EXISTS(SELECT 1 FROM blog WHERE id = #{blogId})")
+    boolean existsById(long blogId);
+
     @Select("SELECT id FROM blog WHERE id = #{blogId} FOR UPDATE")
     Long lockById(long blogId);
 

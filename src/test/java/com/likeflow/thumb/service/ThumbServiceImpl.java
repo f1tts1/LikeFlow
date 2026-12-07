@@ -12,11 +12,13 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.context.annotation.Profile;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.SQLException;
 
 @Service
+@Profile("s2-regression")
 @RequiredArgsConstructor
 public class ThumbServiceImpl implements ThumbService {
     private final UserService userService;

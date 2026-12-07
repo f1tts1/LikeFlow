@@ -24,12 +24,16 @@ mybatis-plus:
   configuration:
     map-underscore-to-camel-case: false
 likeflow:
-  thumb-cache:
-    namespace: ${LIKEFLOW_THUMB_CACHE_NAMESPACE:likeflow:s2:thumb}
-    mode: ${LIKEFLOW_THUMB_CACHE_MODE:redis}
-    pair-heat: ${LIKEFLOW_THUMB_CACHE_PAIR_HEAT:false}
-    negative-l1: ${LIKEFLOW_THUMB_CACHE_NEGATIVE_L1:true}
+  s3:
+    epoch: ${LIKEFLOW_S3_EPOCH:}
+    writes: ${LIKEFLOW_S3_WRITES:false}
+    action: serve
+    slice-millis: ${LIKEFLOW_S3_SLICE_MILLIS:10000}
+    max-pairs: ${LIKEFLOW_S3_MAX_PAIRS:512}
+    max-sealed: ${LIKEFLOW_S3_MAX_SEALED:32}
+    max-age-millis: ${LIKEFLOW_S3_MAX_AGE_MILLIS:30000}
 server:
+  shutdown: graceful
   address: ${LIKEFLOW_BIND_ADDRESS:127.0.0.1}
   port: ${LIKEFLOW_PORT:9199}
   servlet:
