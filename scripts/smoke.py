@@ -5,6 +5,7 @@ from contextlib import closing
 from http.client import HTTPConnection
 import json
 import os
+import time
 from pathlib import Path
 
 
@@ -13,6 +14,7 @@ def main():
     parser.add_argument("--port", type=int, default=9199)
     parser.add_argument("--phase", choices=["cycle", "before-restart", "after-restart"], default="cycle")
     parser.add_argument("--cookie-file", type=Path, help="private file to save or reuse both sessions across restart")
+    parser.add_argument("--settle-timeout", type=float, default=25)
     args = parser.parse_args()
     if args.phase != "cycle" and args.cookie_file is None:
         parser.error("restart phases require --cookie-file")
@@ -42,8 +44,14 @@ def main():
         def state(cookie, liked, count):
             detail, _ = call("/blog/get?blogId=201", cookie=cookie)
             blogs, _ = call("/blog/list", cookie=cookie)
-            assert detail in blogs
-            assert detail["hasThumb"] is liked and detail["thumbCount"] == count
+            listing = next(row for row in blogs if row["id"] == detail["id"])
+            assert detail["hasThumb"] is liked and listing["hasThumb"] is liked
+            deadline = time.monotonic() + args.settle_timeout
+            while detail["thumbCount"] != count:
+                assert time.monotonic() < deadline, (detail, count)
+                time.sleep(.1)
+                detail, _ = call("/blog/get?blogId=201", cookie=cookie)
+                assert detail["hasThumb"] is liked
 
         call("/index")
         assert call("/user/get/login")[0] is None

@@ -4,12 +4,17 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
+import threading
 import time
 import uuid
+
+from reconcile_s3 import redis_pairs, verify_sets
 
 ROOT = Path(__file__).resolve().parents[1]
 LARGE = 9007199254740993
@@ -57,17 +62,23 @@ class Deployment:
                 "mysql", self.schema]
 
     def redis(self, *command):
-        response = self.compose("exec", "-T", "redis", "redis-cli", "--json", *command,
-                                capture_output=True).stdout
+        response = subprocess.check_output(
+            ["redis-cli", "-h", "127.0.0.1", "-p", self.env["LIKEFLOW_REDIS_PORT"], "--json", *command],
+            text=True, timeout=10)
         return json.loads(response)
 
-    def provision(self):
+    def provision(self, ddl_path=ROOT / "sql/create_table.sql"):
         user, secret = self.env["LIKEFLOW_DB_USER"], self.env["LIKEFLOW_DB_PASSWORD"]
-        self.sql(f"CREATE DATABASE {self.schema}; CREATE USER '{user}'@'%' IDENTIFIED BY '{secret}';"
-                 f"GRANT SELECT, INSERT, UPDATE, DELETE ON {self.schema}.* TO '{user}'@'%';", schema=False)
-        ddl = (ROOT / "sql/create_table.sql").read_text()
+        self.sql(f"CREATE DATABASE {self.schema}; CREATE USER '{user}'@'%' IDENTIFIED BY '{secret}';",
+                 schema=False)
+        ddl = ddl_path.read_text()
         self.sql(ddl)
         self.sql(ddl)
+        self.sql(f"GRANT SELECT ON {self.schema}.* TO '{user}'@'%';"
+                 f"GRANT UPDATE ON {self.schema}.blog TO '{user}'@'%';"
+                 f"GRANT INSERT, DELETE ON {self.schema}.thumb TO '{user}'@'%';")
+        if "thumb_flush_slice" in ddl:
+            self.sql(f"GRANT INSERT, UPDATE ON {self.schema}.thumb_flush_slice TO '{user}'@'%';")
 
     def app(self, jar=None, *, writes=False, init=False):
         assert self.process is None
@@ -109,12 +120,12 @@ class Deployment:
             self.process.wait(timeout=35)
             self.process = None
 
-    def http(self, path, cookie=None, blog=None, allowed=(200,)):
+    def http(self, path, cookie=None, blog=None, allowed=(200,), timeout=5):
         headers = {"Cookie": cookie} if cookie else {}
         if blog is not None:
             headers["Content-Type"] = "application/json"
         body = json.dumps({"blogId": str(blog)}) if blog is not None else None
-        with closing(HTTPConnection("127.0.0.1", self.args.port, timeout=5)) as conn:
+        with closing(HTTPConnection("127.0.0.1", self.args.port, timeout=timeout)) as conn:
             conn.request("GET" if blog is None else "POST", "/api" + path, body, headers)
             reply = conn.getresponse()
             response = json.loads(reply.read())
@@ -126,9 +137,9 @@ class Deployment:
         assert result["data"]["id"] == str(user)
         return header.split(";", 1)[0]
 
-    def change(self, cookie, blog, like, expected=200):
+    def change(self, cookie, blog, like, expected=200, timeout=5):
         status, result, _ = self.http("/thumb/do" if like else "/thumb/undo", cookie, blog,
-                                      allowed=(200, 409, 503, 404))
+                                      allowed=(200, 409, 503, 404), timeout=timeout)
         if expected is not None:
             assert status == expected, result
             if expected == 200:
@@ -148,19 +159,12 @@ class Deployment:
             "HEXISTS", self.prefix + "meta", "first")
 
     def reconcile(self, expected):
-        actual = {tuple(map(int, line.split())) for line in self.sql("SELECT userId,blogId FROM thumb").splitlines()}
-        users = self.redis("KEYS", self.prefix + "user:*")  # Small, isolated test data.
-        realtime = {(int(key.rsplit(":", 1)[1]), int(blog)) for key in users
-                    for blog, value in self.redis("HGETALL", key).items() if value == "1"}
-        assert all(value == "1" for key in users for value in self.redis("HVALS", key))
-        assert actual == expected == realtime, (expected, realtime, actual)
-        counts = {int(blog): int(count) for blog, count in
-                  (row.split() for row in self.sql("SELECT id,thumbCount FROM blog").splitlines())}
-        assert counts == {blog: sum(pair[1] == blog for pair in expected) for blog in counts}
-        assert self.sql((ROOT / "sql/reconcile.sql").read_text()) == ""
+        return verify_sets(self.sql, redis_pairs(self.redis, self.prefix), expected)
 
 
 def crash_at_commit_boundaries(deploy, cookie, expected):
+    inserts = f"SELECT COALESCE(SUM(inserted), 0) FROM thumb_flush_slice WHERE epoch='{deploy.epoch}'"
+    committed_before = int(deploy.sql(inserts))
     deploy.stop()
     deploy.app(writes=True)
     with subprocess.Popen(deploy.mysql_lock_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -183,7 +187,7 @@ def crash_at_commit_boundaries(deploy, cookie, expected):
         finally:
             deploy.sql(f"KILL CONNECTION {connection}", schema=False)
 
-    assert deploy.redis("ACL", "SETUSER", "default", "-unlink") == "OK"
+    assert deploy.redis("ACL", "SETUSER", "default", "-hset") == "OK"
     try:
         # Starting in maintenance replays the immutable head immediately.
         deploy.ready_cookie = None
@@ -194,14 +198,17 @@ def crash_at_commit_boundaries(deploy, cookie, expected):
                 deploy.redis("LLEN", deploy.prefix + "sealed") == 1)
 
         until(committed_without_cleanup)
+        head = deploy.redis("LINDEX", deploy.prefix + "sealed", "0")
+        seq = head.split(":", 1)[0]
+        assert deploy.redis("HGETALL", deploy.prefix + f"delta:{seq}") == {"102:201": "1"}
         deploy.stop(crash=True)
     finally:
-        assert deploy.redis("ACL", "SETUSER", "default", "+unlink") == "OK"
+        assert deploy.redis("ACL", "SETUSER", "default", "+hset") == "OK"
     deploy.ready_cookie = cookie
     deploy.app(writes=False)
     until(deploy.drained)
     deploy.reconcile(expected | {(102, 201)})
-    assert deploy.sql(f"SELECT SUM(inserted) FROM thumb_flush_slice WHERE epoch='{deploy.epoch}'") == "2"
+    assert int(deploy.sql(inserts)) == committed_before + 1
     print("Precommit rollback and postcommit crash before cleanup replayed without a duplicate", flush=True)
 
 
@@ -224,6 +231,12 @@ def verify(deploy):
 
     deploy.app(init=True)
     deploy.reconcile({(101, LARGE)})
+    try:
+        deploy.reconcile({(102, LARGE)})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Reconciliation accepted a different member with the same count")
     deploy.app(writes=True)
     if not deploy.args.baseline:
         first, second = deploy.login(101), deploy.login(102)
@@ -232,6 +245,9 @@ def verify(deploy):
     assert deploy.state(second, LARGE, False) == 1
     assert deploy.state(None, LARGE, None) == 1
     assert deploy.change(first, 12345, True, 404) == (404, 40400)
+    if deploy.args.smoke:
+        subprocess.run(["python3", str(ROOT / "scripts/smoke.py"), "--port", str(deploy.args.port)],
+                       check=True, timeout=65)
     say("Migration preserved stored relationship, large ID, counts and two independent sessions")
 
     deploy.ready_cookie = first
@@ -245,6 +261,13 @@ def verify(deploy):
     deploy.app(writes=False)
     until(deploy.drained)
     deploy.reconcile({(101, LARGE), (102, LARGE)})
+    if deploy.args.smoke:
+        result = subprocess.check_output(
+            ["python3", str(ROOT / "scripts/reconcile_s3.py"), "--db", deploy.schema, "--epoch", deploy.epoch,
+             "--mysql-user", deploy.env["LIKEFLOW_DB_USER"], "--mysql-port", deploy.env["LIKEFLOW_MYSQL_PORT"],
+             "--redis-port", deploy.env["LIKEFLOW_REDIS_PORT"]],
+            env=dict(os.environ, MYSQL_PWD=deploy.env["LIKEFLOW_DB_PASSWORD"]), text=True, timeout=20)
+        assert json.loads(result)["relationships"] == 2, result
     deploy.change(second, 201, True, 503)
     assert deploy.state(first, LARGE, True) == deploy.state(second, LARGE, True) == 2
     say("Concurrent duplicate transitions, active-slice recovery and maintenance gate passed")
@@ -275,7 +298,6 @@ def verify_clock_and_late_request(deploy):
         return deploy.redis("EVAL", script, "1", prefix, op, "512", "32", *arguments, str(seconds))
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        import threading
         observed, release = threading.Event(), threading.Event()
 
         def late_request():
@@ -300,8 +322,45 @@ def verify_clock_and_late_request(deploy):
     assert run("clean", before_midnight + 86401,
                deploy.redis("LINDEX", prefix + "sealed", "0")) == 1
     assert run("write", before_midnight - 60, "101", "201", "1", "30000")[0] == "3"
-    print("Redis Lua sealed at midnight/minute boundary and kept monotonic sequence across dates and rollback",
+    assert run("seal", before_midnight - 59, "timed", "1000") == 1
+    assert run("write", before_midnight - 59, "101", "201", "-1", "30000")[0] == "4"
+    print("Redis Lua sealed across ordinary minutes and midnight, with no sequence reuse after clock rollback",
           flush=True)
+
+
+def verify_client_timeout(deploy, cookie):
+    accepted = threading.Event()
+    client_done = threading.Event()
+    outcome = []
+
+    class DropReply(BaseHTTPRequestHandler):
+        def do_POST(self):
+            # Forward to the real API and withhold its receipt from this client.
+            outcome.append(deploy.change(cookie, 201, False, None))
+            accepted.set()
+            client_done.wait(5)
+
+    with HTTPServer(("127.0.0.1", 0), DropReply) as proxy:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            proxy.timeout = 5
+            dispatched = pool.submit(proxy.handle_request)
+            try:
+                with closing(HTTPConnection("127.0.0.1", proxy.server_port, timeout=.2)) as connection:
+                    connection.request("POST", "/api/thumb/undo", "{}")
+                    try:
+                        connection.getresponse()
+                    except socket.timeout:
+                        pass
+                    else:
+                        raise AssertionError("Expected client timeout without a receipt")
+                assert accepted.wait(5)
+                assert outcome == [(200, 0)]
+            finally:
+                client_done.set()
+            dispatched.result()
+    deploy.state(cookie, 201, False)
+    until(deploy.drained)
+    print("Client timed out on a withheld receipt and read the accepted state on reconnect", flush=True)
 
 
 def verify_faults(deploy):
@@ -341,7 +400,9 @@ def verify_faults(deploy):
     deploy.reconcile({(101, 201)})
     assert deploy.sql(f"SELECT inserted,deleted FROM thumb_flush_slice WHERE epoch='{deploy.epoch}' "
                       "AND seq>0 ORDER BY seq") == "1\t0\n0\t1\n1\t0"
-    print(f"Three ordered slices and capacity rejection passed, catch-up {time.monotonic() - start:.3f}s", flush=True)
+    elapsed = time.monotonic() - start
+    assert elapsed <= 60, elapsed
+    print(f"Three ordered slices and capacity rejection passed, catch-up {elapsed:.3f}s", flush=True)
 
     deploy.change(second, LARGE, True)
     deploy.compose("kill", "-s", "SIGKILL", "redis", capture_output=True)
@@ -354,7 +415,7 @@ def verify_faults(deploy):
     deploy.change(first, LARGE, True)
     deploy.compose("stop", "-t", "0", "mysql", capture_output=True)
     try:
-        assert deploy.change(second, 201, True, 503) == (503, 50300)
+        assert deploy.change(second, 201, True, 503, timeout=12) == (503, 50300)
     finally:
         deploy.compose("up", "-d", "--wait", "mysql", capture_output=True)
     until(deploy.drained, 60)
@@ -373,6 +434,10 @@ def verify_faults(deploy):
     until(deploy.drained)
     deploy.reconcile({(101, 201), (101, LARGE), (102, 201), (102, LARGE)})
     print("Unknown durability result closed the gate and replay preserved the executed transition", flush=True)
+    deploy.stop()
+    deploy.app(writes=True)
+    verify_client_timeout(deploy, second)
+    deploy.reconcile({(101, 201), (101, LARGE), (102, LARGE)})
 
 
 def main():
@@ -381,8 +446,11 @@ def main():
     parser.add_argument("--jar", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, help="clean v2.0.0 Jar for cookie migration and rollback")
     parser.add_argument("--port", type=int, default=19237)
+    parser.add_argument("--smoke", action="store_true", help="also run the public smoke and reconciliation commands")
     parser.add_argument("--slice-millis", type=int, default=10000)
-    parser.add_argument("--faults", action="store_true")
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--faults", action="store_true")
+    scenarios.add_argument("--empty", action="store_true")
     parser.add_argument("--logs", type=Path, required=True)
     args = parser.parse_args()
     if not args.project.startswith("likeflow-s3-"):
@@ -391,7 +459,15 @@ def main():
     deploy = Deployment(args)
     print(f"Verifying epoch {deploy.epoch} against schema {deploy.schema}", flush=True)
     try:
-        (verify_faults if args.faults else verify)(deploy)
+        if args.empty:
+            deploy.provision()
+            deploy.app(init=True)
+            deploy.app()
+            assert deploy.http("/blog/list")[1]["data"] == []
+            assert deploy.reconcile(set()) == 0
+            print("Empty database initialized and reconciled", flush=True)
+        else:
+            (verify_faults if args.faults else verify)(deploy)
     finally:
         deploy.stop()
 

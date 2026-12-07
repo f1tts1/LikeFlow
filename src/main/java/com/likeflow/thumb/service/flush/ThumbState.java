@@ -68,7 +68,8 @@ public class ThumbState {
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 50300, "点赞刷库积压，请稍后重试");
         }
         var receipt = (List<?>) result;
-        log.debug("s3 accepted seq={} time={} user={} blog={} like={}", receipt.get(0), receipt.get(1), user, blog, like);
+        log.debug("s3 accepted seq={} time={} confirmed={} user={} blog={} like={}",
+                receipt.get(0), receipt.get(1), System.currentTimeMillis(), user, blog, like);
     }
 
     public List<Boolean> read(long user, List<Long> blogs) {

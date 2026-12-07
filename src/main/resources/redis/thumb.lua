@@ -34,7 +34,14 @@ local head = redis.call('LINDEX', queue, 0)
 if op == 'clean' then
     if head ~= ARGV[4] then return 0 end
     local number = string.match(head, '^(%d+):')
-    redis.call('UNLINK', prefix .. 'delta:' .. number)
+    local sealedData = prefix .. 'delta:' .. number
+    -- Redis does not roll back commands executed before a Lua runtime error.
+    if not (redis.acl_check_cmd('UNLINK', sealedData)
+            and redis.acl_check_cmd('LPOP', queue)
+            and redis.acl_check_cmd('HSET', meta, 'cleaned', number)) then
+        return redis.error_reply('S3 cleanup commands denied')
+    end
+    redis.call('UNLINK', sealedData)
     redis.call('LPOP', queue)
     redis.call('HSET', meta, 'cleaned', number)
     return 1
