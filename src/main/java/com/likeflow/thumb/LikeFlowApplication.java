@@ -9,7 +9,9 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 public class LikeFlowApplication {
     public static void main(String[] args) {
         var context = SpringApplication.run(LikeFlowApplication.class, args);
-        if ("initialize".equals(context.getEnvironment().getProperty("likeflow.s3.action"))) {
+        var environment = context.getEnvironment();
+        String mode = environment.getProperty("likeflow.thumb-mode", "s3");
+        if ("initialize".equals(environment.getProperty("likeflow." + mode + ".action"))) {
             context.close();
         }
     }

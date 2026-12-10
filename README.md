@@ -45,6 +45,33 @@ java -jar target/likeflow-3.0.0.jar
 
 ## 日常重启与所有者切换
 
+### S4 开发验收环境
+
+S4 单事件路径可用 `LIKEFLOW_THUMB_MODE=s4` 在独立部署中试跑。当前默认仍为 S3。S4 使用固定 `thumb-topic` 和 `thumb-subscription`。请让每套隔离环境使用独立 Broker、MySQL schema、Redis 卷和 HTTP 端口。
+
+```bash
+docker compose -p likeflow-s4-mq -f compose.rocketmq.yaml up -d
+docker compose -p likeflow-s4-mq -f compose.rocketmq.yaml exec -T broker \
+  sh mqadmin updateTopic -n namesrv:9876 -c LikeFlowS4 -t thumb-topic -r 1 -w 1
+```
+
+NameServer 对宿主开放 `127.0.0.1:49876`，Broker 地址为 `127.0.0.1:41011`，使用持久卷和同步刷盘。应用默认连接该 NameServer，也可显式设置 `LIKEFLOW_S4_NAMESERVER`。部署配置面向本机 Jar 验收。
+
+首次启动时，等 Broker 注册后执行 `updateTopic`，以输出中的 `create topic ... success` 确认主题创建成功。隔离 Broker 可以用 `./mvnw -B -ntp -Dtest=RocketMqProbeIT test` 验证生产确认、重试和死信。探针使用固定业务组，连接地址通过 `LIKEFLOW_TEST_NAMESERVER` 设置。另设 `LIKEFLOW_TEST_SERVER`、`LIKEFLOW_TEST_USER`、`LIKEFLOW_TEST_PASSWORD` 指向可建删测试 schema 的隔离 MySQL。
+
+试跑已有数据前，按 S3 流程停止新写、等待在途、排空并对账，然后停止 S3 Jar。将 `sql/upgrade_s4.sql` 应用到已核对的 schema，给应用账号 `thumb_active_epoch` 和 `thumb_event_watermark` 的 SELECT、INSERT、UPDATE 权限，沿用原库和 Redis Session 配置。生成新的 `LIKEFLOW_S4_EPOCH`，先用关闭写入的环境初始化，再启动只读验收。
+
+```bash
+export LIKEFLOW_THUMB_MODE=s4 LIKEFLOW_S4_WRITES=false
+export LIKEFLOW_S4_EPOCH=$(uuidgen | tr '[:upper:]' '[:lower:]')
+java -jar target/likeflow-3.0.0.jar --spring.main.web-application-type=none --likeflow.s4.action=initialize
+java -jar target/likeflow-3.0.0.jar
+```
+
+用原 Cookie 核对列表、详情和存量大 ID 关系后，可以受控重启并设置 `LIKEFLOW_S4_WRITES=true`。HTTP 成功对应 Redis 本地 AOF 确认，计数读取 MySQL 已提交值。初始化 epoch 应随部署配置保存，同卷重启使用该值。
+
+### S3 同卷重启
+
 日常重启先停原进程，在相同 MySQL、Redis 卷、Session 配置及已保存的 epoch 上，以 `serve` 模式启动唯一实例。已提交但尚未清理的队首会按处理标记跳过业务更新，清理后才开放个人读写。维护模式下个人读在恢复后可用，写闸保持关闭。
 
 退役 epoch 的两端水位可能仍然自洽，启动校验无法识别这种误配。部署时记录当前 epoch 和退役清单，切换前核对配置。是否自动阻断退役 epoch 仍待决定。

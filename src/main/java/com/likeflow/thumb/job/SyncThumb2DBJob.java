@@ -5,6 +5,7 @@ import com.likeflow.thumb.mapper.BlogMapper;
 import com.likeflow.thumb.mapper.ThumbMapper;
 import com.likeflow.thumb.service.flush.ThumbState;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -22,6 +23,7 @@ import java.util.TreeMap;
 
 @Slf4j
 @Component
+@ConditionalOnProperty(name = "likeflow.thumb-mode", havingValue = "s3", matchIfMissing = true)
 class SyncThumb2DBJob {
     private final ThumbState state;
     private final FlushSettings settings;

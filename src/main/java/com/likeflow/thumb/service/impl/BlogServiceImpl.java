@@ -9,7 +9,6 @@ import com.likeflow.thumb.model.vo.BlogVO;
 import com.likeflow.thumb.service.BlogService;
 import com.likeflow.thumb.service.ThumbService;
 import com.likeflow.thumb.service.UserService;
-import com.likeflow.thumb.service.flush.ThumbState;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -21,7 +20,6 @@ import java.util.stream.IntStream;
 @RequiredArgsConstructor
 public class BlogServiceImpl implements BlogService {
     private final BlogMapper blogs;
-    private final ThumbState states;
     private final ThumbService thumbs;
     private final UserService users;
 
@@ -50,7 +48,7 @@ public class BlogServiceImpl implements BlogService {
         if (user == null || list.isEmpty()) {
             return list.stream().map(blog -> toView(blog, null)).toList();
         }
-        var liked = states.read(user.getId(), list.stream().map(Blog::getId).toList());
+        var liked = thumbs.read(user.getId(), list.stream().map(Blog::getId).toList());
         return IntStream.range(0, list.size()).mapToObj(i -> toView(list.get(i), liked.get(i))).toList();
     }
 

@@ -24,6 +24,15 @@ mybatis-plus:
   configuration:
     map-underscore-to-camel-case: false
 likeflow:
+  thumb-mode: ${LIKEFLOW_THUMB_MODE:s3}
+  s4:
+    epoch: ${LIKEFLOW_S4_EPOCH:}
+    writes: ${LIKEFLOW_S4_WRITES:false}
+    action: serve
+    nameserver: ${LIKEFLOW_S4_NAMESERVER:127.0.0.1:49876}
+    max-pending: ${LIKEFLOW_S4_MAX_PENDING:10000}
+    max-age-millis: ${LIKEFLOW_S4_MAX_AGE_MILLIS:30000}
+    max-retries: ${LIKEFLOW_S4_MAX_RETRIES:3}
   s3:
     epoch: ${LIKEFLOW_S3_EPOCH:}
     writes: ${LIKEFLOW_S3_WRITES:false}

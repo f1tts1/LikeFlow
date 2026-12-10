@@ -8,6 +8,7 @@ import com.likeflow.thumb.service.UserService;
 import com.likeflow.thumb.service.flush.ThumbState;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -15,6 +16,7 @@ import org.springframework.stereotype.Service;
 import java.util.List;
 
 @Service
+@ConditionalOnProperty(name = "likeflow.thumb-mode", havingValue = "s3", matchIfMissing = true)
 @RequiredArgsConstructor
 public class ThumbServiceRedisImpl implements ThumbService {
     private final UserService users;
@@ -33,7 +35,12 @@ public class ThumbServiceRedisImpl implements ThumbService {
 
     @Override
     public Boolean hasThumb(Long blogId, Long userId) {
-        return state.read(userId, List.of(blogId)).getFirst();
+        return read(userId, List.of(blogId)).getFirst();
+    }
+
+    @Override
+    public List<Boolean> read(long userId, List<Long> blogIds) {
+        return state.read(userId, blogIds);
     }
 
     private boolean change(DoThumbRequest thumb, HttpServletRequest request, boolean like) {

@@ -1,0 +1,31 @@
+services:
+  namesrv:
+    image: apache/rocketmq:5.5.0
+    command: ["sh", "mqnamesrv"]
+    environment:
+      JAVA_OPT_EXT: "-Xms128m -Xmx256m -Xmn64m"
+    ports:
+      - "127.0.0.1:49876:9876"
+  broker-store-init:
+    image: apache/rocketmq:5.5.0
+    user: "0:0"
+    entrypoint: ["chown", "3000:3000", "/home/rocketmq/store"]
+    volumes:
+      - broker_data:/home/rocketmq/store
+  broker:
+    image: apache/rocketmq:5.5.0
+    command: ["sh", "mqbroker", "-c", "/tmp/likeflow-broker.conf"]
+    environment:
+      JAVA_OPT_EXT: "-Xms256m -Xmx512m -Xmn128m -XX:MaxDirectMemorySize=512m"
+    volumes:
+      - ./deploy/rocketmq/broker.conf:/tmp/likeflow-broker.conf:ro
+      - broker_data:/home/rocketmq/store
+    ports:
+      - "127.0.0.1:41011:41011"
+    depends_on:
+      namesrv:
+        condition: service_started
+      broker-store-init:
+        condition: service_completed_successfully
+volumes:
+  broker_data:

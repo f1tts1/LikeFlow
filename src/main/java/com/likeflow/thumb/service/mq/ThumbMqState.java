@@ -1,0 +1,154 @@
+package com.likeflow.thumb.service.mq;
+
+import com.likeflow.thumb.common.ApiException;
+import com.likeflow.thumb.config.ThumbMqSettings;
+import com.likeflow.thumb.util.RedisKeyUtil;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Component;
+import redis.clients.jedis.Jedis;
+import redis.clients.jedis.exceptions.JedisException;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.function.Function;
+
+@Component
+@Slf4j
+@ConditionalOnProperty(name = "likeflow.thumb-mode", havingValue = "s4")
+public class ThumbMqState {
+    private final RedisConnectionFactory connections;
+    private final ThumbMqSettings settings;
+    private final String prefix;
+    private final String admit;
+    private final String read;
+    private volatile boolean started;
+    private volatile boolean uncertain;
+
+    ThumbMqState(RedisConnectionFactory connections, ThumbMqSettings settings) throws IOException {
+        this.connections = connections;
+        this.settings = settings;
+        prefix = "likeflow:s4:" + settings.epoch() + ":";
+        admit = script("admit-mq.lua");
+        read = script("read-mq.lua");
+    }
+
+    private static String script(String name) throws IOException {
+        try (var stream = new ClassPathResource("redis/" + name).getInputStream()) {
+            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    public void requireWritable() {
+        if (!started || !settings.writes() || uncertain) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 50300, "点赞写入暂不可用");
+        }
+    }
+
+    public void change(long user, long blog, boolean like) {
+        requireWritable();
+        Long result;
+        try {
+            result = redis(jedis -> {
+                long status = (Long) jedis.eval(admit, List.of(key("meta"), key("outbox"),
+                                targetKey(user), userKey(user)),
+                        List.of(Long.toString(blog), Long.toString(user), like ? "1" : "0",
+                                Integer.toString(settings.maxPending()), Long.toString(settings.maxAgeMillis())));
+                if (status == 1) {
+                    confirm(jedis);
+                }
+                return status;
+            });
+        } catch (JedisException | IllegalStateException error) {
+            uncertain = true;
+            log.error("S4 mutation outcome unknown; write gate closed", error);
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 50301, "点赞结果未知，请查询当前状态");
+        }
+        if (result == -1) {
+            throw new ApiException(HttpStatus.CONFLICT, 40900, like ? "已点赞" : "尚未点赞");
+        }
+        if (result == 0) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 50300, "点赞积压或恢复中");
+        }
+    }
+
+    public List<Boolean> read(long user, List<Long> blogs) {
+        if (!started) {
+            throw unavailable();
+        }
+        return redis(jedis -> {
+            var response = (List<?>) jedis.eval(read, List.of(key("meta"), userKey(user)),
+                    blogs.stream().map(String::valueOf).toList());
+            if (response == null) {
+                throw unavailable();
+            }
+            return response.stream().map(value -> {
+                if (value != null && !"1".equals(value)) {
+                    throw new IllegalStateException("Unexpected S4 status");
+                }
+                return value != null;
+            }).toList();
+        });
+    }
+
+    private static ApiException unavailable() {
+        return new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 50300, "点赞状态恢复中");
+    }
+
+    public void start() {
+        started = true;
+    }
+
+    public boolean started() {
+        return started;
+    }
+
+    public void stopWrites() {
+        uncertain = true;
+    }
+
+    public <T> T redis(Function<Jedis, T> work) {
+        try (var connection = connections.getConnection()) {
+            return work.apply((Jedis) connection.getNativeConnection());
+        }
+    }
+
+    public void verifyRedis(Jedis jedis) {
+        var expected = Map.of("appendonly", "yes", "appendfsync", "always",
+                "no-appendfsync-on-rewrite", "no", "maxmemory-policy", "noeviction");
+        if (!jedis.configGet(expected.keySet().toArray(String[]::new)).equals(expected)
+                || Long.parseLong(jedis.configGet("maxmemory").get("maxmemory")) <= 0
+                || !jedis.info("persistence").lines().anyMatch("aof_last_write_status:ok"::equals)) {
+            throw new IllegalStateException("S4 requires a healthy bounded Redis with AOF always");
+        }
+    }
+
+    public void barrier(Jedis jedis) {
+        jedis.set(key("barrier"), UUID.randomUUID().toString());
+        confirm(jedis);
+    }
+
+    public static void confirm(Jedis jedis) {
+        if (jedis.waitAOF(1, 0, 500).getKey() != 1) {
+            throw new IllegalStateException("Redis local AOF acknowledgment missing");
+        }
+    }
+
+    public String userKey(long user) {
+        return RedisKeyUtil.userKey(prefix, Long.toString(user));
+    }
+
+    public String targetKey(long user) {
+        return key("target:" + user);
+    }
+
+    public String key(String suffix) {
+        return prefix + suffix;
+    }
+}

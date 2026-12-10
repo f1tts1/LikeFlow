@@ -4,6 +4,7 @@ import com.likeflow.thumb.common.ApiException;
 import com.likeflow.thumb.config.FlushSettings;
 import com.likeflow.thumb.util.RedisKeyUtil;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.http.HttpStatus;
@@ -20,6 +21,7 @@ import java.util.UUID;
 import java.util.function.Function;
 
 @Component
+@ConditionalOnProperty(name = "likeflow.thumb-mode", havingValue = "s3", matchIfMissing = true)
 @Slf4j
 public class ThumbState {
     private final RedisConnectionFactory connections;
