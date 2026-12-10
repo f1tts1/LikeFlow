@@ -32,6 +32,7 @@ export LIKEFLOW_TEST_PASSWORD="$MYSQL_ROOT_PASSWORD"
 export LIKEFLOW_DB_URL=jdbc:mysql://127.0.0.1:33316/likeflow
 export LIKEFLOW_DB_USER=likeflow
 # 安全设置并导出 LIKEFLOW_DB_PASSWORD。
+# 首次导入时生成并保存。日常重启从部署配置加载已保存的值。
 export LIKEFLOW_S3_EPOCH=$(uuidgen | tr '[:upper:]' '[:lower:]')
 export LIKEFLOW_S3_WRITES=false
 java -jar target/likeflow-3.0.0.jar --spring.main.web-application-type=none --likeflow.s3.action=initialize
@@ -40,9 +41,15 @@ java -jar target/likeflow-3.0.0.jar
 
 记录并在每次普通启动时复用 `LIKEFLOW_S3_EPOCH`。初始化从 MySQL 一致快照全量写入并校验新世代。初始化失败后保持停写，定位故障后以新的 UUID 重做。普通启动检查 Redis 世代和 MySQL 水位，先恢复遗留片，再进入实时读写。用 `LIKEFLOW_S3_WRITES=true` 重启唯一实例启用写入。其他环境变量见 [.env.example](.env.example)。
 
-`verify` 在随机命名的 schema 和 Redis 前缀运行历史 HTTP、事务、并发与 S2 缓存回归。测试 MySQL 账号需具备建删库和触发器权限。S3 的真实 Jar 验收入口为 `scripts/verify_s3.py`，覆盖持久回执、原 Cookie、进程及容器故障、排空与回退。
+`verify` 在专用 schema 中建表、准备存量，用生产初始化入口导入随机 epoch，再以该 epoch 启动 HTTP 服务。默认测试覆盖会话、错误码、大 ID、跨批次列表、真实 Lua 赞撤和并发冲突，排空后核对明细与计数。测试账号需能建删测试库和读写其中的表，Redis 使用上述持久化配置。跨版本会话、故障恢复和回退由真实 Jar 验收。
 
-## 从 v2 升级与回退
+## 日常重启与所有者切换
+
+日常重启先停原进程，在相同 MySQL、Redis 卷、Session 配置及已保存的 epoch 上，以 `serve` 模式启动唯一实例。已提交但尚未清理的队首会按处理标记跳过业务更新，清理后才开放个人读写。维护模式下个人读在恢复后可用，写闸保持关闭。
+
+退役 epoch 的两端水位可能仍然自洽，启动校验无法识别这种误配。部署时记录当前 epoch 和退役清单，切换前核对配置。是否自动阻断退役 epoch 仍待决定。
+
+### 从 v2 升级与回退
 
 1. 停止赞撤流量和直接 SQL 写入，等待在途请求及数据库事务结束，关闭旧 Jar。执行 `sql/reconcile.sql`，预期零行。备份 MySQL 和 Redis，保留原 Redis 卷、Session 命名空间和 Cookie 配置。
 2. 应用 v3 建表 SQL，更新应用账号权限和 Redis AOF/内存配置。生成新世代，执行上面的初始化命令。保持写闸关闭，读列表和详情核对已有关系、空关系、匿名状态、大 ID 和原 Cookie。v2 的缓存字段可能含负状态且会过期，迁移数据来自 MySQL 明细。
@@ -91,6 +98,6 @@ python3 scripts/verify_s3.py --project likeflow-s3-check --jar target/likeflow-3
 python3 scripts/verify_s3.py --project likeflow-s3-check --jar target/likeflow-3.0.0.jar --empty --logs /tmp/likeflow-empty
 ```
 
-可在第一条命令传入干净 `v2.0.0` 的 `--baseline` Jar，把原 Cookie、旧缓存和 v2 回退纳入同一次验收。
+在第一条命令加 `--baseline <v2.0.0.jar> --previous-v3 <原v3.0.0.jar> --smoke`，可验证原 v2 Cookie 迁移、原 v3 提交后强杀、候选 Jar 接管队首，以及排空后回退 v2。脚本检查队首、水位、原标记、明细、计数及独立预期关系。使用 `--batch` 在单独的 schema 验证多博客 CASE、同博客净零、缺失明细与越界计数触发整片回滚。故障组会暂停专用容器并临时修改其 Redis ACL。
 
 `scripts/benchmark_s3.py` 复用原负载的 1,000 个用户、100 个博客、种子 42。默认 1/8/32 并发、读/写/混合、均匀/单博客热点、三轮，测量 120 秒。以 `--workload`、`--pattern`、`--concurrency`、`--seconds` 和 `--rounds` 选择组合。对照运行传入 `--sync --baseline-source <干净的v2.0.0目录>` 和对应 Jar，使用 v2 Compose 默认 AOF everysec 环境。v3 环境保持 AOF always。逐组报告 HTTP 受理率、实际 DB 变更、完整片数、最旧片龄、确认至提交延迟和停流后的追平时间。两版本顺序运行，测量之外建库、预登录、排空和对账。

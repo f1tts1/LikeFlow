@@ -1,13 +1,13 @@
-package com.likeflow.thumb.service.flush;
+package com.likeflow.thumb.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.UUID;
 
 @ConfigurationProperties("likeflow.s3")
-record FlushSettings(String epoch, boolean writes, String action, int sliceMillis,
+public record FlushSettings(String epoch, boolean writes, String action, int sliceMillis,
                      int maxPairs, int maxSealed, int maxAgeMillis) {
-    FlushSettings {
+    public FlushSettings {
         if (epoch == null || !UUID.fromString(epoch).toString().equals(epoch)) {
             throw new IllegalArgumentException("LIKEFLOW_S3_EPOCH must be a canonical UUID");
         }

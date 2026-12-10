@@ -1,4 +1,4 @@
-package com.likeflow.thumb.service.flush;
+package com.likeflow.thumb.service.impl;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.likeflow.thumb.common.ApiException;
@@ -7,32 +7,46 @@ import com.likeflow.thumb.model.entity.Blog;
 import com.likeflow.thumb.model.entity.User;
 import com.likeflow.thumb.model.vo.BlogVO;
 import com.likeflow.thumb.service.BlogService;
+import com.likeflow.thumb.service.ThumbService;
+import com.likeflow.thumb.service.UserService;
+import com.likeflow.thumb.service.flush.ThumbState;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
-import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
 import java.util.stream.IntStream;
 
 @Service
-@Profile("!s2-regression")
 @RequiredArgsConstructor
-class RedisBlogService implements BlogService {
+public class BlogServiceImpl implements BlogService {
     private final BlogMapper blogs;
     private final ThumbState states;
+    private final ThumbService thumbs;
+    private final UserService users;
 
     @Override
-    public BlogVO getBlogVOById(long blogId, User user) {
+    public List<Blog> listById() {
+        return blogs.selectList(Wrappers.<Blog>lambdaQuery().orderByAsc(Blog::getId));
+    }
+
+    @Override
+    public BlogVO getBlogVOById(long blogId, HttpServletRequest request) {
         Blog blog = blogs.selectById(blogId);
         if (blog == null) {
             throw ApiException.notFound("博客不存在");
         }
-        return toView(blog, user == null ? null : states.read(user.getId(), List.of(blogId)).getFirst());
+        return getBlogVO(blog, users.getLoginUser(request));
     }
 
     @Override
-    public List<BlogVO> getBlogVOList(User user) {
-        List<Blog> list = blogs.selectList(Wrappers.<Blog>lambdaQuery().orderByAsc(Blog::getId));
+    public BlogVO getBlogVO(Blog blog, User user) {
+        return toView(blog, user == null ? null : thumbs.hasThumb(blog.getId(), user.getId()));
+    }
+
+    @Override
+    public List<BlogVO> getBlogVOList(List<Blog> list, HttpServletRequest request) {
+        User user = users.getLoginUser(request);
         if (user == null || list.isEmpty()) {
             return list.stream().map(blog -> toView(blog, null)).toList();
         }

@@ -1,25 +1,24 @@
 package com.likeflow.thumb;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.likeflow.thumb.service.ThumbReadCache;
 import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.data.redis.core.ScanOptions;
-import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.jdbc.datasource.init.ScriptUtils;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
-import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -27,36 +26,31 @@ import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.CountDownLatch;
+import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.function.IntFunction;
 import java.util.stream.IntStream;
-import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
+import static org.awaitility.Awaitility.await;
 
-@org.springframework.test.context.ActiveProfiles("s2-regression")
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class MySqlApiTest {
     private static final String SCHEMA = "likeflow_test_" + UUID.randomUUID().toString().replace("-", "");
     private static final String SERVER = System.getenv().getOrDefault("LIKEFLOW_TEST_SERVER", "jdbc:mysql://127.0.0.1:33316");
     private static final String USER = System.getenv().getOrDefault("LIKEFLOW_TEST_USER", "root");
     private static final String PASSWORD = System.getenv().getOrDefault("LIKEFLOW_TEST_PASSWORD", "");
+    private static final String EPOCH = UUID.randomUUID().toString();
+    private static final String PREFIX = "likeflow:s3:" + EPOCH + ":";
     private static boolean schemaCreated;
 
     @Autowired TestRestTemplate http;
-    @Autowired DataSource dataSource;
     @Autowired JdbcTemplate jdbc;
+    @Autowired ThreadPoolTaskScheduler scheduler;
     @Autowired StringRedisTemplate redis;
-    @MockitoSpyBean ThumbReadCache cache;
 
     @DynamicPropertySource
     static void mysql(DynamicPropertyRegistry properties) throws SQLException {
@@ -66,19 +60,47 @@ class MySqlApiTest {
                 statement.execute("CREATE DATABASE " + SCHEMA);
                 schemaCreated = true;
             }
+            try (var connection = DriverManager.getConnection(SERVER + "/" + SCHEMA, USER, PASSWORD);
+                 var statement = connection.createStatement()) {
+                ScriptUtils.executeSqlScript(connection, new FileSystemResource("sql/create_table.sql"));
+                ScriptUtils.executeSqlScript(connection, new FileSystemResource("sql/seed.sql"));
+                statement.executeUpdate("INSERT INTO thumb(userId,blogId) VALUES (101,201)");
+                statement.executeUpdate("UPDATE blog SET thumbCount=1 WHERE id=201");
+            }
+            try (var ignored = new SpringApplicationBuilder(LikeFlowApplication.class).run(
+                    "--spring.main.web-application-type=none", "--likeflow.s3.action=initialize",
+                    "--likeflow.s3.writes=false", "--likeflow.s3.epoch=" + EPOCH,
+                    "--spring.datasource.url=" + SERVER + "/" + SCHEMA,
+                    "--spring.datasource.username=" + USER, "--spring.datasource.password=" + PASSWORD)) {
+                // Complete offline import before the HTTP server takes ownership.
+            }
         }
         properties.add("spring.datasource.url", () -> SERVER + "/" + SCHEMA);
         properties.add("spring.datasource.username", () -> USER);
         properties.add("spring.datasource.password", () -> PASSWORD);
-        properties.add("spring.datasource.hikari.connection-init-sql", () -> "SET SESSION innodb_lock_wait_timeout=2");
         properties.add("spring.session.redis.namespace", () -> "likeflow:test:" + SCHEMA);
-        properties.add("likeflow.thumb-cache.namespace", () -> "likeflow:test:thumb:" + SCHEMA);
-        properties.add("likeflow.thumb-cache.mode", () -> "redis");
+        properties.add("likeflow.s3.epoch", () -> EPOCH);
+        properties.add("likeflow.s3.writes", () -> true);
+        properties.add("likeflow.s3.slice-millis", () -> 250);
+    }
+
+    @BeforeAll
+    void awaitPersonalReads() {
+        String cookie = login(101);
+        await().atMost(Duration.ofSeconds(15)).until(() ->
+                get("/blog/get?blogId=201", cookie).getStatusCode() == HttpStatus.OK);
     }
 
     @AfterAll
-    static void dropSchema() throws SQLException {
+    void dropSchema() throws SQLException {
         if (schemaCreated) {
+            awaitDrain();
+            scheduler.shutdown();
+            for (String pattern : List.of(PREFIX + "*", "likeflow:test:" + SCHEMA + ":*")) {
+                try (var keys = redis.scan(ScanOptions.scanOptions().match(pattern).build())) {
+                    keys.forEachRemaining(redis::unlink);
+                }
+            }
             try (var connection = DriverManager.getConnection(SERVER + "/", USER, PASSWORD);
                  var statement = connection.createStatement()) {
                 statement.execute("DROP DATABASE " + SCHEMA);
@@ -86,27 +108,22 @@ class MySqlApiTest {
         }
     }
 
-    @BeforeEach
-    void reset() {
-        try (var keys = redis.scan(ScanOptions.scanOptions().match("likeflow:test:thumb:" + SCHEMA + ":*").build())) {
-            keys.forEachRemaining(redis::unlink);
-        }
-        runSql("create_table");
-        jdbc.update("DELETE FROM thumb");
-        jdbc.update("DELETE FROM blog");
-        jdbc.update("DELETE FROM user");
+    private void awaitDrain() {
+        await().atMost(Duration.ofSeconds(15)).until(() -> {
+            var meta = redis.opsForHash().multiGet(PREFIX + "meta", List.of("active", "cleaned", "first"));
+            return meta.get(2) == null && Long.parseLong(meta.get(0).toString())
+                    == Long.parseLong(meta.get(1).toString()) + 1;
+        });
     }
 
     @Test
-    void readsEmptySchemaAndAnonymousBlogsWithoutStartingSession() {
-        assertThat(expect(get("/blog/list", null), 200, 0).size()).isZero();
+    void readsAnonymousBlogsWithoutStartingSession() {
         var anonymous = get("/user/get/login", null);
         assertThat(expect(anonymous, 200, 0).isNull()).isTrue();
         assertThat(anonymous.getHeaders().getFirst(HttpHeaders.SET_COOKIE)).isNull();
 
-        runSql("seed");
         JsonNode list = expect(get("/blog/list", null), 200, 0);
-        assertThat(list.size()).isEqualTo(2);
+        assertThat(list.size()).isGreaterThanOrEqualTo(2);
         assertThat(list.get(0).get("hasThumb").isNull()).isTrue();
         JsonNode large = expect(get("/blog/get?blogId=9007199254740993", null), 200, 0);
         assertThat(large.get("id").textValue()).isEqualTo("9007199254740993");
@@ -123,10 +140,6 @@ class MySqlApiTest {
 
     @Test
     void cookieIdentifiesUserAndReadPathsAgreeOnPersonalState() {
-        runSql("seed");
-        // SQL seed uses auto-increment, while the application assigns IDs on insert.
-        jdbc.update("INSERT INTO thumb (userId,blogId) VALUES (101,201)");
-        jdbc.update("UPDATE blog SET thumbCount=1 WHERE id=201");
         String first = login(101);
         String second = login(102);
         assertThat(expect(get("/user/get/login", first), 200, 0).get("id").textValue()).isEqualTo("101");
@@ -140,8 +153,25 @@ class MySqlApiTest {
     }
 
     @Test
+    void readsAcrossBatchBoundaryInBlogOrder() {
+        jdbc.batchUpdate("INSERT INTO blog(id,userId,content) VALUES (?,101,'batch')",
+                IntStream.range(1000, 1513).mapToObj(id -> new Object[]{id}).toList());
+        String cookie = login(101);
+        long last = 9007199254740993L;
+        expect(thumb("do", cookie, last), 200, 0);
+        JsonNode list = expect(get("/blog/list", cookie), 200, 0);
+        assertThat(list.size()).isGreaterThan(512);
+        assertThat(list.get(0).path("id").asText()).isEqualTo("201");
+        assertThat(list.get(0).get("hasThumb").booleanValue()).isTrue();
+        assertThat(list.get(511).get("hasThumb").booleanValue()).isFalse();
+        assertThat(list.get(list.size() - 1).path("id").asText()).isEqualTo(Long.toString(last));
+        assertThat(list.get(list.size() - 1).get("hasThumb").booleanValue()).isTrue();
+        expect(thumb("undo", cookie, last), 200, 0);
+        awaitDrain();
+    }
+
+    @Test
     void rotatesSessionCookieAndPreservesExactUserIdInRedis() {
-        runSql("seed");
         long largeId = 9007199254740993L;
         jdbc.update("INSERT INTO user(id,username) VALUES (?, 'large user')", largeId);
         String oldCookie = login(101);
@@ -172,135 +202,59 @@ class MySqlApiTest {
     }
 
     @Test
-    void fillsMixedStatusesAndRejectsRestoredPositiveAndNegativeSnapshots() {
-        runSql("seed");
-        String first = login(101);
-        String second = login(102);
-        long initialGets = redisCalls("hget");
-        expect(get("/blog/get?blogId=201", first), 200, 0);
-        assertThat(redisCalls("hget") - initialGets).isEqualTo(1);
-        String key = cacheKey(101);
-        var fields = redis.<String, String>opsForHash();
-        assertThat(fields.entries(key)).containsOnlyKeys("201");
-        assertThat(fields.get(key, "201")).endsWith(":0");
-        byte[] negative = redis.dump(key);
-        long initialMultiGets = redisCalls("hmget");
-        assertState(first, 201, false, 0);
-        assertThat(redisCalls("hmget") - initialMultiGets).isEqualTo(1);
-        assertThat(fields.entries(key)).containsOnlyKeys("201", "9007199254740993");
-
-        expect(thumb("do", first, 201), 200, 0);
-        redis.restore(key, negative, 5, TimeUnit.MINUTES, true);
-        assertState(first, 201, true, 1);
-        assertState(second, 201, false, 1);
-        Long thumbId = jdbc.queryForObject("SELECT id FROM thumb WHERE userId=101 AND blogId=201", Long.class);
-        assertThat(fields.get(key, "201")).endsWith(":" + thumbId);
-        byte[] positive = redis.dump(key);
-
-        expect(thumb("undo", first, 201), 200, 0);
-        redis.restore(key, positive, 5, TimeUnit.MINUTES, true);
-        assertState(first, 201, false, 0);
-        redis.unlink(key);
-        assertThat(expect(get("/user/get/login", first), 200, 0).get("id").asText()).isEqualTo("101");
-        assertState(first, 201, false, 0);
-        assertThat(fields.get(key, "201")).endsWith(":0");
-        assertReconciled();
-    }
-
-    @Test
-    void holdsTheSnapshotAcrossRefillAndSerializesTheSameUsersWrite() throws Exception {
-        runSql("seed");
-        String reader = login(101);
-        String writer = login(101);
-        String other = login(102);
-        var refillReached = new CountDownLatch(1);
-        var writerReached = new CountDownLatch(1);
-        var releaseRefill = new CountDownLatch(1);
-        doAnswer(call -> {
-            refillReached.countDown();
-            assertThat(releaseRefill.await(5, TimeUnit.SECONDS)).isTrue();
-            return call.callRealMethod();
-        }).when(cache).store(eq(101L), anyLong(), any());
-        doAnswer(call -> {
-            writerReached.countDown();
-            return call.callRealMethod();
-        }).when(cache).write(eq(101L), any());
-
-        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
-            var read = pool.submit(() -> get("/blog/get?blogId=201", reader));
-            try {
-                assertThat(refillReached.await(5, TimeUnit.SECONDS)).isTrue();
-                var write = pool.submit(() -> thumb("do", writer, 201));
-                assertThat(writerReached.await(5, TimeUnit.SECONDS)).isTrue();
-                expect(thumb("do", other, 201), 200, 0);
-                assertThatThrownBy(() -> write.get(150, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
-                releaseRefill.countDown();
-                JsonNode old = expect(read.get(5, TimeUnit.SECONDS), 200, 0);
-                assertThat(old.get("hasThumb").booleanValue()).isFalse();
-                assertThat(old.get("thumbCount").intValue()).isZero();
-                expect(write.get(5, TimeUnit.SECONDS), 200, 0);
-                // Simulate the Redis server receiving an old refill after the writer completed.
-                String key = cacheKey(101);
-                var fields = redis.<String, String>opsForHash();
-                String oldField = fields.get(key, "201");
-                assertState(reader, 201, true, 2);
-                fields.put(key, "201", oldField);
-                assertState(reader, 201, true, 2);
-            } finally {
-                releaseRefill.countDown();
-            }
-        }
-        assertThat(likedUsers(201)).containsExactly(101L, 102L);
-        assertReconciled();
-    }
-
-    @Test
     void appliesOnlyValidStateTransitions() {
-        runSql("seed");
+        jdbc.update("INSERT INTO blog(id,userId,content) VALUES (301,101,'并发测试')");
         String first = login(101);
         String second = login(102);
         for (String action : List.of("do", "undo")) {
-            expect(thumb(action, null, 201), 401, 40100);
+            expect(thumb(action, null, 301), 401, 40100);
             expect(thumb(action, first, 999), 404, 40400);
             for (String invalid : List.of("{}", "null", "{", "{\"blogId\":0}", "{\"blogId\":1.2}",
                     "{\"blogId\":\"1.2\"}", "{\"blogId\":\"9223372036854775808\"}")) {
                 expect(post(action, first, invalid), 400, 40000);
             }
         }
-        expect(thumb("undo", first, 201), 409, 40900);
-        assertThat(expect(thumb("do", first, 201), 200, 0).booleanValue()).isTrue();
-        expect(thumb("do", first, 201), 409, 40900);
-        assertState(first, 201, true, 1);
-        assertState(second, 201, false, 1);
-        assertThat(likedUsers(201)).containsExactly(101L);
+        expect(thumb("undo", first, 301), 409, 40900);
+        assertThat(expect(thumb("do", first, 301), 200, 0).booleanValue()).isTrue();
+        expect(thumb("do", first, 301), 409, 40900);
+        assertThat(redis.opsForHash().get(PREFIX + "user:101", "301")).isEqualTo("1");
+        assertThat(expect(get("/blog/get?blogId=301", first), 200, 0).path("hasThumb").asBoolean()).isTrue();
+        awaitDrain();
+        assertState(first, 301, true, 1);
+        assertState(second, 301, false, 1);
+        assertThat(likedUsers(301)).containsExactly(101L);
         assertReconciled();
 
-        assertThat(expect(thumb("undo", first, 201), 200, 0).booleanValue()).isTrue();
-        expect(thumb("undo", first, 201), 409, 40900);
-        assertState(first, 201, false, 0);
-        assertThat(likedUsers(201)).isEmpty();
+        assertThat(expect(thumb("undo", first, 301), 200, 0).booleanValue()).isTrue();
+        expect(thumb("undo", first, 301), 409, 40900);
+        awaitDrain();
+        assertState(first, 301, false, 0);
+        assertThat(likedUsers(301)).isEmpty();
 
         long largeId = 9007199254740993L;
         expect(thumb("do", first, largeId), 200, 0);
+        awaitDrain();
         assertState(first, largeId, true, 1);
         expect(post("undo", first, "{\"blogId\":" + largeId + "}"), 200, 0);
+        awaitDrain();
         assertState(first, largeId, false, 0);
         assertReconciled();
     }
 
     @Test
     void serializesDuplicateRequestsForOneCookie() throws Exception {
-        runSql("seed");
+        jdbc.update("INSERT INTO blog(id,userId,content) VALUES (302,101,'并发测试')");
         String cookie = login(101);
         for (int round = 0; round < 2; round++) {
             for (String action : List.of("do", "undo")) {
-                var responses = parallel(32, index -> thumb(action, cookie, 201));
+                var responses = parallel(32, index -> thumb(action, cookie, 302));
                 assertThat(responses).filteredOn(r -> r.getStatusCode().value() == 200).hasSize(1)
                         .allSatisfy(r -> assertThat(expect(r, 200, 0).booleanValue()).isTrue());
                 assertThat(responses).filteredOn(r -> r.getStatusCode().value() != 200).hasSize(31)
                         .allSatisfy(r -> expect(r, 409, 40900));
                 List<Long> expected = action.equals("do") ? List.of(101L) : List.of();
-                assertThat(likedUsers(201)).containsExactlyElementsOf(expected);
+                awaitDrain();
+                assertThat(likedUsers(302)).containsExactlyElementsOf(expected);
                 assertReconciled();
             }
         }
@@ -308,9 +262,9 @@ class MySqlApiTest {
 
     @Test
     void reconcilesMixedConcurrentActionsForTheSamePair() throws Exception {
-        runSql("seed");
+        jdbc.update("INSERT INTO blog(id,userId,content) VALUES (303,101,'并发测试')");
         String cookie = login(101);
-        var responses = parallel(32, index -> thumb(index % 2 == 0 ? "do" : "undo", cookie, 201));
+        var responses = parallel(32, index -> thumb(index % 2 == 0 ? "do" : "undo", cookie, 303));
         int expected = 0;
         for (int index = 0; index < responses.size(); index++) {
             var response = responses.get(index);
@@ -322,114 +276,33 @@ class MySqlApiTest {
             }
         }
         assertThat(expected).isBetween(0, 1);
-        assertThat(likedUsers(201)).containsExactlyElementsOf(expected == 1 ? List.of(101L) : List.of());
+        awaitDrain();
+        assertThat(likedUsers(303)).containsExactlyElementsOf(expected == 1 ? List.of(101L) : List.of());
         assertReconciled();
     }
 
     @Test
     void preservesEveryUsersLikeOnAHotBlog() throws Exception {
-        runSql("seed");
+        jdbc.update("INSERT INTO blog(id,userId,content) VALUES (304,101,'并发测试')");
         List<Long> users = IntStream.range(300, 332).mapToObj(i -> (long) i).toList();
         jdbc.batchUpdate("INSERT INTO user (id,username) VALUES (?,?)",
                 users.stream().map(id -> new Object[]{id, "并发用户 " + id}).toList());
         List<String> cookies = users.stream().map(this::login).toList();
-        assertThat(parallel(32, i -> thumb("do", cookies.get(i), 201)))
+        assertThat(parallel(32, i -> thumb("do", cookies.get(i), 304)))
                 .allSatisfy(r -> assertThat(expect(r, 200, 0).booleanValue()).isTrue());
-        assertThat(likedUsers(201)).containsExactlyElementsOf(users);
+        awaitDrain();
+        assertThat(likedUsers(304)).containsExactlyElementsOf(users);
         assertReconciled();
 
-        assertThat(parallel(16, i -> thumb("undo", cookies.get(2 * i), 201)))
+        assertThat(parallel(16, i -> thumb("undo", cookies.get(2 * i), 304)))
                 .allSatisfy(r -> assertThat(expect(r, 200, 0).booleanValue()).isTrue());
-        assertThat(likedUsers(201)).containsExactlyElementsOf(users.stream().filter(id -> id % 2 == 1).toList());
+        awaitDrain();
+        assertThat(likedUsers(304)).containsExactlyElementsOf(users.stream().filter(id -> id % 2 == 1).toList());
         assertReconciled();
-    }
-
-    @Test
-    void rollsBackBothInsertAndDeleteWhenCountUpdateThrows() {
-        runSql("seed");
-        String cookie = login(101);
-        rejectCountUpdates();
-        try {
-            expect(thumb("do", cookie, 201), 500, 50001);
-            assertThat(likedUsers(201)).isEmpty();
-            assertState(cookie, 201, false, 0);
-            assertReconciled();
-        } finally {
-            jdbc.execute("DROP TRIGGER reject_count");
-        }
-
-        expect(thumb("do", cookie, 201), 200, 0);
-        Long original = jdbc.queryForObject("SELECT id FROM thumb WHERE userId=101 AND blogId=201", Long.class);
-        assertThat(original).isPositive();
-        rejectCountUpdates();
-        try {
-            expect(thumb("undo", cookie, 201), 500, 50001);
-            assertThat(jdbc.queryForObject("SELECT id FROM thumb WHERE userId=101 AND blogId=201", Long.class))
-                    .isEqualTo(original);
-            assertState(cookie, 201, true, 1);
-            assertReconciled();
-        } finally {
-            jdbc.execute("DROP TRIGGER reject_count");
-        }
-        expect(thumb("undo", cookie, 201), 200, 0);
-        assertReconciled();
-    }
-
-    @Test
-    void rollsBackDeleteWhenCountUpdateMatchesZeroRows() {
-        runSql("seed");
-        jdbc.update("INSERT INTO thumb (userId,blogId) VALUES (101,201)");
-        String cookie = login(101);
-        expect(thumb("undo", cookie, 201), 500, 50001);
-        assertThat(likedUsers(201)).containsExactly(101L);
-        assertThat(jdbc.queryForObject("SELECT thumbCount FROM blog WHERE id=201", Integer.class)).isZero();
-        assertState(cookie, 201, true, 0);
-    }
-
-    @Test
-    void exitsFailedLockWaitAndCanWriteAfterRelease() throws SQLException {
-        runSql("seed");
-        String cookie = login(101);
-        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
-            connection.setAutoCommit(false);
-            try (var locked = statement.executeQuery("SELECT id FROM blog WHERE id=201 FOR UPDATE")) {
-                assertThat(locked.next()).isTrue();
-                expect(thumb("do", cookie, 201), 500, 50001);
-                assertThat(likedUsers(201)).isEmpty();
-            } finally {
-                connection.rollback();
-            }
-        }
-        expect(thumb("do", cookie, 201), 200, 0);
-        assertThat(likedUsers(201)).containsExactly(101L);
-        assertReconciled();
-    }
-
-    private void rejectCountUpdates() {
-        jdbc.execute("""
-                CREATE TRIGGER reject_count BEFORE UPDATE ON blog FOR EACH ROW
-                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test count update failure'
-                """);
     }
 
     private List<Long> likedUsers(long blogId) {
         return jdbc.queryForList("SELECT userId FROM thumb WHERE blogId=? ORDER BY userId", Long.class, blogId);
-    }
-
-    private String cacheKey(long userId) {
-        String pattern = "likeflow:test:thumb:" + SCHEMA + ":*:" + userId;
-        try (var keys = redis.scan(ScanOptions.scanOptions().match(pattern).build())) {
-            String key = keys.next();
-            assertThat(keys.hasNext()).isFalse();
-            return key;
-        }
-    }
-
-    private long redisCalls(String command) {
-        var info = redis.execute((RedisCallback<java.util.Properties>) connection ->
-                connection.serverCommands().info("commandstats"));
-        return Long.parseLong(Objects.requireNonNull(info).getProperty("cmdstat_" + command, "calls=0")
-                .split(",", 2)[0].substring("calls=".length()));
     }
 
     private void assertReconciled() {
@@ -473,10 +346,6 @@ class MySqlApiTest {
             headers.set(HttpHeaders.COOKIE, cookie);
         }
         return http.exchange("/api/thumb/" + action, HttpMethod.POST, new HttpEntity<>(payload, headers), JsonNode.class);
-    }
-
-    private void runSql(String name) {
-        new ResourceDatabasePopulator(new FileSystemResource("sql/" + name + ".sql")).execute(dataSource);
     }
 
     private String login(long id) {

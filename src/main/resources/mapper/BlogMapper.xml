@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.likeflow.thumb.mapper.BlogMapper">
+    <sql id="deltaById">
+        CASE id
+        <foreach collection="countMap" index="id" item="delta">WHEN #{id} THEN #{delta}</foreach>
+        END
+    </sql>
+    <update id="batchUpdateThumbCount">
+        UPDATE blog SET thumbCount = thumbCount + <include refid="deltaById"/>
+        WHERE id IN
+        <foreach collection="countMap" index="id" item="delta" open="(" separator="," close=")">#{id}</foreach>
+        AND thumbCount + <include refid="deltaById"/> BETWEEN 0 AND 2147483647
+    </update>
+</mapper>

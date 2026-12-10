@@ -18,18 +18,6 @@ local function seal(size)
     redis.call('HDEL', meta, 'first')
 end
 
-if op == 'read' then
-    local statuses = {}
-    local user = prefix .. 'user:' .. ARGV[4]
-    for offset = 5, #ARGV, 512 do
-        local fields = {}
-        for i = offset, math.min(offset + 511, #ARGV) do fields[#fields + 1] = ARGV[i] end
-        local batch = redis.call('HMGET', user, unpack(fields))
-        for _, value in ipairs(batch) do statuses[#statuses + 1] = value end
-    end
-    return statuses
-end
-
 local head = redis.call('LINDEX', queue, 0)
 if op == 'clean' then
     if head ~= ARGV[4] then return 0 end

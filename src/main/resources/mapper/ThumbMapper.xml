@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.likeflow.thumb.mapper.ThumbMapper">
+    <sql id="tuples">
+        <foreach collection="pairs" item="pair" separator=",">(#{pair.userId}, #{pair.blogId})</foreach>
+    </sql>
+    <insert id="batchInsert">
+        INSERT INTO thumb(userId, blogId) VALUES <include refid="tuples"/>
+    </insert>
+    <delete id="batchDelete">
+        DELETE FROM thumb WHERE (userId, blogId) IN (<include refid="tuples"/>)
+    </delete>
+</mapper>

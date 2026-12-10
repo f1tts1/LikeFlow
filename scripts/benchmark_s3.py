@@ -51,6 +51,7 @@ def run_case(deploy, workload, pattern, concurrency):
                ",".join(f"({i},1,'bench-{i}','LikeFlow benchmark')" for i in range(1, 101)) + ";")
     if async_mode:
         deploy.env["LOGGING_LEVEL_COM_LIKEFLOW_THUMB_SERVICE_FLUSH"] = "DEBUG"
+        deploy.env["LOGGING_LEVEL_COM_LIKEFLOW_THUMB_JOB"] = "DEBUG"
         deploy.app(init=True)
     deploy.app(writes=True)
     cookies = {}

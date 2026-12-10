@@ -162,11 +162,12 @@ class Deployment:
         return verify_sets(self.sql, redis_pairs(self.redis, self.prefix), expected)
 
 
-def crash_at_commit_boundaries(deploy, cookie, expected):
+def crash_at_commit_boundaries(deploy, cookie, expected, writer_jar=None):
     inserts = f"SELECT COALESCE(SUM(inserted), 0) FROM thumb_flush_slice WHERE epoch='{deploy.epoch}'"
     committed_before = int(deploy.sql(inserts))
     deploy.stop()
-    deploy.app(writes=True)
+    deploy.app(writer_jar, writes=True)
+    until(lambda: deploy.http("/blog/get?blogId=201", cookie, allowed=(200, 503))[0] == 200)
     with subprocess.Popen(deploy.mysql_lock_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True) as lock:
         lock.stdin.write("START TRANSACTION; SELECT id FROM blog WHERE id=201 FOR UPDATE;\n"
@@ -179,7 +180,9 @@ def crash_at_commit_boundaries(deploy, cookie, expected):
 
             def waiting_to_update():
                 return bool(deploy.sql("SELECT waiting_pid FROM sys.innodb_lock_waits "
-                                       "WHERE waiting_query LIKE 'UPDATE blog SET thumbCount%'", schema=False))
+                                       f"WHERE locked_table_schema='{deploy.schema}' AND locked_table_name='blog' "
+                                       "AND REGEXP_LIKE(waiting_query, '^UPDATE[[:space:]]+blog"
+                                       "[[:space:]]+SET[[:space:]]+thumbCount', 'i')", schema=False))
 
             until(waiting_to_update)
             assert deploy.sql("SELECT COUNT(*) FROM thumb WHERE blogId=201") == "0"
@@ -191,7 +194,7 @@ def crash_at_commit_boundaries(deploy, cookie, expected):
     try:
         # Starting in maintenance replays the immutable head immediately.
         deploy.ready_cookie = None
-        deploy.app(writes=False)
+        deploy.app(writer_jar, writes=False)
 
         def committed_without_cleanup():
             return deploy.sql("SELECT COUNT(*) FROM thumb WHERE blogId=201") == "1" and (
@@ -199,7 +202,12 @@ def crash_at_commit_boundaries(deploy, cookie, expected):
 
         until(committed_without_cleanup)
         head = deploy.redis("LINDEX", deploy.prefix + "sealed", "0")
-        seq = head.split(":", 1)[0]
+        seq = int(head.split(":", 1)[0])
+        marker_sql = (f"SELECT inserted, deleted, blogs_updated, committed_at FROM thumb_flush_slice "
+                      f"WHERE epoch='{deploy.epoch}' AND seq={seq}")
+        marker = deploy.sql(marker_sql)
+        assert marker.split("\t")[:3] == ["1", "0", "1"]
+        assert int(deploy.redis("HGET", deploy.prefix + "meta", "cleaned")) == seq - 1
         assert deploy.redis("HGETALL", deploy.prefix + f"delta:{seq}") == {"102:201": "1"}
         deploy.stop(crash=True)
     finally:
@@ -208,6 +216,10 @@ def crash_at_commit_boundaries(deploy, cookie, expected):
     deploy.app(writes=False)
     until(deploy.drained)
     deploy.reconcile(expected | {(102, 201)})
+    assert deploy.state(cookie, 201, True) == 1
+    assert deploy.sql(marker_sql) == marker
+    assert int(deploy.redis("HGET", deploy.prefix + "meta", "cleaned")) == seq
+    assert deploy.redis("EXISTS", deploy.prefix + f"delta:{seq}") == 0
     assert int(deploy.sql(inserts)) == committed_before + 1
     print("Precommit rollback and postcommit crash before cleanup replayed without a duplicate", flush=True)
 
@@ -262,10 +274,12 @@ def verify(deploy):
     until(deploy.drained)
     deploy.reconcile({(101, LARGE), (102, LARGE)})
     if deploy.args.smoke:
+        expected_file = deploy.args.logs / "expected.tsv"
+        expected_file.write_text(f"101\t{LARGE}\n102\t{LARGE}\n")
         result = subprocess.check_output(
             ["python3", str(ROOT / "scripts/reconcile_s3.py"), "--db", deploy.schema, "--epoch", deploy.epoch,
              "--mysql-user", deploy.env["LIKEFLOW_DB_USER"], "--mysql-port", deploy.env["LIKEFLOW_MYSQL_PORT"],
-             "--redis-port", deploy.env["LIKEFLOW_REDIS_PORT"]],
+             "--redis-port", deploy.env["LIKEFLOW_REDIS_PORT"], "--expected", str(expected_file)],
             env=dict(os.environ, MYSQL_PWD=deploy.env["LIKEFLOW_DB_PASSWORD"]), text=True, timeout=20)
         assert json.loads(result)["relationships"] == 2, result
     deploy.change(second, 201, True, 503)
@@ -273,6 +287,14 @@ def verify(deploy):
     say("Concurrent duplicate transitions, active-slice recovery and maintenance gate passed")
 
     crash_at_commit_boundaries(deploy, second, {(101, LARGE), (102, LARGE)})
+
+    if deploy.args.previous_v3:
+        deploy.stop()
+        deploy.app(writes=True)
+        deploy.change(second, 201, False)
+        until(deploy.drained)
+        crash_at_commit_boundaries(deploy, second, {(101, LARGE), (102, LARGE)}, deploy.args.previous_v3)
+        print(f"Previous v3 head cleaned exactly once by candidate in epoch {deploy.epoch}", flush=True)
 
     if deploy.args.baseline:
         deploy.stop()
@@ -440,16 +462,84 @@ def verify_faults(deploy):
     deploy.reconcile({(101, 201), (101, LARGE), (102, LARGE)})
 
 
+def verify_batch_rollback(deploy):
+    deploy.provision()
+    deploy.sql((ROOT / "sql/seed.sql").read_text())
+    deploy.sql("INSERT INTO blog(id,userId,content) VALUES (202,101,'batch');"
+               "INSERT INTO thumb(userId,blogId) VALUES (101,201);"
+               "UPDATE blog SET thumbCount=1 WHERE id=201;")
+    deploy.env.update(LIKEFLOW_S3_SLICE_MILLIS="60000", LIKEFLOW_S3_MAX_AGE_MILLIS="120000")
+    deploy.app(init=True)
+    deploy.app(writes=True)
+    first, second = deploy.login(101), deploy.login(102)
+    until(lambda: deploy.http("/blog/get?blogId=201", first, allowed=(503, 200))[0] == 200)
+    deploy.change(first, 201, False)
+    deploy.change(second, 201, True)
+    deploy.change(first, 202, True)
+    deploy.change(first, LARGE, True)
+    deploy.stop(crash=True)
+    # Damage one durable input at a time while the isolated deployment is stopped.
+    for damage, repair in [
+        ("DELETE FROM thumb WHERE userId=101 AND blogId=201", "INSERT INTO thumb(userId,blogId) VALUES (101,201)"),
+        (f"UPDATE blog SET thumbCount=2147483647 WHERE id={LARGE}", f"UPDATE blog SET thumbCount=0 WHERE id={LARGE}"),
+    ]:
+        deploy.sql(damage)
+        snapshot = "SELECT userId,blogId FROM thumb ORDER BY userId,blogId; SELECT id,thumbCount FROM blog ORDER BY id"
+        before = deploy.sql(snapshot)
+        log = deploy.args.logs / "app.log"
+        offset = log.stat().st_size
+        deploy.app()
+
+        def failed_head():
+            with log.open("rb") as stream:
+                stream.seek(offset)
+                return b"S3 recovery requires inspection" in stream.read()
+
+        until(failed_head)
+        assert deploy.redis("LLEN", deploy.prefix + "sealed") == 1
+        assert deploy.sql("SELECT MAX(seq) FROM thumb_flush_slice") == "0"
+        assert deploy.sql(snapshot) == before
+        assert deploy.http("/blog/get?blogId=201", first, allowed=(503,))[1]["code"] == 50300
+        deploy.stop()
+        deploy.sql(repair)
+    deploy.app()
+    until(deploy.drained)
+    deploy.reconcile({(102, 201), (101, 202), (101, LARGE)})
+    assert deploy.sql("SELECT inserted,deleted,blogs_updated FROM thumb_flush_slice WHERE seq=1") == "3\t1\t2"
+    until(lambda: deploy.http("/blog/get?blogId=201", first, allowed=(503, 200))[0] == 200)
+    deploy.stop()
+    deploy.ready_cookie = second
+    deploy.app(writes=True)
+    deploy.change(second, 202, True)
+    deploy.change(second, 202, False)
+    deploy.stop(crash=True)
+    deploy.app(writes=False)
+    until(deploy.drained)
+    assert deploy.sql("SELECT inserted,deleted,blogs_updated FROM thumb_flush_slice WHERE seq=2") == "0\t0\t0"
+    deploy.reconcile({(102, 201), (101, 202), (101, LARGE)})
+
+    meta = deploy.prefix + "meta"
+    deploy.redis("RENAME", meta, meta + ":saved")
+    try:
+        for path in ("/blog/get?blogId=201", "/blog/list"):
+            deploy.http(path, first, allowed=(500, 503))
+    finally:
+        deploy.redis("RENAME", meta + ":saved", meta)
+    print("Missing detail and overflowing count rolled back the whole slice; repaired replay updated two blogs", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, help="dedicated likeflow-s3-* Compose project")
     parser.add_argument("--jar", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, help="clean v2.0.0 Jar for cookie migration and rollback")
+    parser.add_argument("--previous-v3", type=Path, help="original v3 Jar for committed-head takeover")
     parser.add_argument("--port", type=int, default=19237)
     parser.add_argument("--smoke", action="store_true", help="also run the public smoke and reconciliation commands")
     parser.add_argument("--slice-millis", type=int, default=10000)
     scenarios = parser.add_mutually_exclusive_group()
     scenarios.add_argument("--faults", action="store_true")
+    scenarios.add_argument("--batch", action="store_true", help="batch row-count and rollback checks")
     scenarios.add_argument("--empty", action="store_true")
     parser.add_argument("--logs", type=Path, required=True)
     args = parser.parse_args()
@@ -466,6 +556,8 @@ def main():
             assert deploy.http("/blog/list")[1]["data"] == []
             assert deploy.reconcile(set()) == 0
             print("Empty database initialized and reconciled", flush=True)
+        elif args.batch:
+            verify_batch_rollback(deploy)
         else:
             (verify_faults if args.faults else verify)(deploy)
     finally:

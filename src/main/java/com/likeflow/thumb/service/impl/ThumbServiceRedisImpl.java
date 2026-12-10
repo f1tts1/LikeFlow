@@ -1,21 +1,22 @@
-package com.likeflow.thumb.service.flush;
+package com.likeflow.thumb.service.impl;
 
 import com.likeflow.thumb.common.ApiException;
 import com.likeflow.thumb.mapper.BlogMapper;
 import com.likeflow.thumb.model.dto.thumb.DoThumbRequest;
 import com.likeflow.thumb.service.ThumbService;
 import com.likeflow.thumb.service.UserService;
+import com.likeflow.thumb.service.flush.ThumbState;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
-import org.springframework.context.annotation.Profile;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
+import java.util.List;
+
 @Service
-@Profile("!s2-regression")
 @RequiredArgsConstructor
-class RedisThumbService implements ThumbService {
+public class ThumbServiceRedisImpl implements ThumbService {
     private final UserService users;
     private final BlogMapper blogs;
     private final ThumbState state;
@@ -28,6 +29,11 @@ class RedisThumbService implements ThumbService {
     @Override
     public Boolean undoThumb(DoThumbRequest thumb, HttpServletRequest request) {
         return change(thumb, request, false);
+    }
+
+    @Override
+    public Boolean hasThumb(Long blogId, Long userId) {
+        return state.read(userId, List.of(blogId)).getFirst();
     }
 
     private boolean change(DoThumbRequest thumb, HttpServletRequest request, boolean like) {
