@@ -11,7 +11,8 @@ public class LikeFlowApplication {
         var context = SpringApplication.run(LikeFlowApplication.class, args);
         var environment = context.getEnvironment();
         String mode = environment.getProperty("likeflow.thumb-mode", "s3");
-        if ("initialize".equals(environment.getProperty("likeflow." + mode + ".action"))) {
+        String action = environment.getProperty("likeflow." + mode + ".action", "serve");
+        if (!"serve".equals(action)) {
             context.close();
         }
     }

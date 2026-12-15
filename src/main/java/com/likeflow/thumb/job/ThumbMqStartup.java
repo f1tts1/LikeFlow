@@ -30,6 +30,8 @@ class ThumbMqStartup implements ApplicationRunner {
     private final TransactionTemplate transactions;
     private final ThumbConsumerConfig rocket;
     private final ThumbConsumer consumer;
+    private final ThumbOutbox outbox;
+    private final ThumbReconcileJob reconcile;
 
     @Override
     public void run(ApplicationArguments args) throws Exception {
@@ -43,6 +45,10 @@ class ThumbMqStartup implements ApplicationRunner {
             initialize();
             return;
         }
+        if (!"serve".equals(settings.action())) {
+            maintenance(args);
+            return;
+        }
         consumer.requireActive(false);
         long committed = jdbc.queryForObject("""
                 SELECT COALESCE(MAX(version),0) FROM thumb_event_watermark WHERE epoch=?
@@ -54,6 +60,30 @@ class ThumbMqStartup implements ApplicationRunner {
         rocket.start();
         state.start();
         log.info("S4 ready epoch={} writes={}", settings.epoch(), settings.writes());
+    }
+
+    private void maintenance(ApplicationArguments args) throws Exception {
+        if (settings.writes()) {
+            throw new IllegalStateException("Close S4 writes before maintenance");
+        }
+        switch (settings.action()) {
+            case "reconcile" -> {
+                if (!reconcile.inspect().clean()) {
+                    throw new IllegalStateException("S4 reconciliation found differences or pending events");
+                }
+            }
+            case "repair" -> reconcile.repair();
+            case "repair-counts" -> reconcile.repairCounts();
+            case "redrive" -> {
+                var versions = args.getOptionValues("likeflow.s4.redrive-version");
+                if (versions == null || versions.size() != 1) {
+                    throw new IllegalArgumentException("Supply one --likeflow.s4.redrive-version");
+                }
+                outbox.redrive(Long.parseLong(versions.getFirst()));
+            }
+            case "retire" -> reconcile.retire();
+            default -> throw new IllegalStateException("Unexpected S4 action " + settings.action());
+        }
     }
 
     private void jedisReady(Jedis jedis, long committed) {

@@ -24,7 +24,7 @@ mybatis-plus:
   configuration:
     map-underscore-to-camel-case: false
 likeflow:
-  thumb-mode: ${LIKEFLOW_THUMB_MODE:s3}
+  thumb-mode: ${LIKEFLOW_THUMB_MODE:s4}
   s4:
     epoch: ${LIKEFLOW_S4_EPOCH:}
     writes: ${LIKEFLOW_S4_WRITES:false}
@@ -33,6 +33,7 @@ likeflow:
     max-pending: ${LIKEFLOW_S4_MAX_PENDING:10000}
     max-age-millis: ${LIKEFLOW_S4_MAX_AGE_MILLIS:30000}
     max-retries: ${LIKEFLOW_S4_MAX_RETRIES:3}
+    consume-batch-size: ${LIKEFLOW_S4_CONSUME_BATCH_SIZE:16}
   s3:
     epoch: ${LIKEFLOW_S3_EPOCH:}
     writes: ${LIKEFLOW_S3_WRITES:false}

@@ -11,12 +11,13 @@ import org.apache.rocketmq.client.consumer.listener.ConsumeConcurrentlyStatus;
 import org.apache.rocketmq.client.consumer.listener.MessageListenerConcurrently;
 import org.apache.rocketmq.client.producer.DefaultMQProducer;
 import org.apache.rocketmq.common.consumer.ConsumeFromWhere;
+import org.apache.rocketmq.common.message.MessageExt;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
-import java.util.List;
+import java.util.ArrayList;
 
 @Configuration(proxyBeanMethods = false)
 @EnableScheduling
@@ -43,29 +44,48 @@ public class ThumbConsumerConfig {
         consumer.setConsumeFromWhere(ConsumeFromWhere.CONSUME_FROM_FIRST_OFFSET);
         consumer.setConsumeThreadMin(1);
         consumer.setConsumeThreadMax(1);
-        consumer.setConsumeMessageBatchMaxSize(1);
+        consumer.setConsumeMessageBatchMaxSize(settings.consumeBatchSize());
         consumer.setMaxReconsumeTimes(settings.maxRetries());
-        consumer.registerMessageListener((MessageListenerConcurrently) (messages, ignored) -> {
-            var message = messages.getFirst();
+        consumer.registerMessageListener((MessageListenerConcurrently) (messages, context) -> {
+            var valid = new ArrayList<ThumbEvent>(messages.size());
+            var malformed = new ArrayList<MessageExt>();
+            for (var message : messages) {
+                try {
+                    var event = json.readValue(message.getBody(), ThumbEvent.class);
+                    event.validate();
+                    valid.add(event);
+                } catch (Exception error) {
+                    malformed.add(message);
+                    log.warn("Invalid thumb message key={} messageId={} reconsume={}",
+                            message.getKeys(), message.getMsgId(), message.getReconsumeTimes(), error);
+                }
+            }
             try {
-                var event = json.readValue(message.getBody(), ThumbEvent.class);
-                thumbs.processBatch(List.of(event));
-                log.debug("Committed or covered thumb event key={} reconsume={}", event.key(), message.getReconsumeTimes());
+                // Check ownership even if the callback carries only invalid messages.
+                thumbs.processBatch(valid);
+                log.debug("Committed or covered thumb event batch size={} valid={}", messages.size(), valid.size());
+                for (var message : malformed) {
+                    consumer.sendMessageBack(message, 0, context.getMessageQueue().getBrokerName());
+                }
                 return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
             } catch (ThumbConsumer.InactiveEpochException error) {
                 state.stopWrites();
                 consumer.suspend();
                 log.error("Stopped consumption for inactive S4 configuration", error);
             } catch (Exception error) {
-                log.warn("Thumb consumption failed key={} messageId={} reconsume={}",
-                        message.getKeys(), message.getMsgId(), message.getReconsumeTimes(), error);
+                log.warn("Thumb consumption failed batch size={} keys={}", messages.size(),
+                        messages.stream().map(MessageExt::getKeys).toList(), error);
             }
             return ConsumeConcurrentlyStatus.RECONSUME_LATER;
         });
     }
 
-    public void start() throws Exception {
+    public void startProducer() throws Exception {
         producer.start();
+    }
+
+    public void start() throws Exception {
+        startProducer();
         consumer.subscribe(TOPIC, "*");
         consumer.start();
     }

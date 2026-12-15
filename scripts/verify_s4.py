@@ -9,9 +9,13 @@ import uuid
 
 from reconcile_s3 import redis_pairs, verify_sets
 from verify_s3 import Deployment, LARGE, ROOT, until
+from verify_s4_consumer import verify_batch, verify_single
+from verify_s4_recovery import (maintenance, rollback_to_s3, verify_lost_reply, verify_outages,
+                                verify_partial_admission, verify_repair)
+from rocket_response_gate import ResponseGate
 
 
-def verify(deploy):
+def verify(deploy, gate=None):
     args = deploy.args
     deploy.provision()
     deploy.sql((ROOT / "sql/seed.sql").read_text())
@@ -31,6 +35,7 @@ def verify(deploy):
     account = deploy.env["LIKEFLOW_DB_USER"]
     for table in ("thumb_active_epoch", "thumb_event_watermark"):
         deploy.sql(f"GRANT INSERT, UPDATE ON {deploy.schema}.{table} TO '{account}'@'%';")
+    deploy.sql(f"GRANT DELETE ON {deploy.schema}.thumb_active_epoch TO '{account}'@'%';")
     epoch = initialize(deploy)
     prefix = f"likeflow:s4:{epoch}:"
     assert deploy.redis("HGET", prefix + "target:101", str(LARGE)) == "0:1"
@@ -53,6 +58,31 @@ def verify(deploy):
         verify_retired_message(deploy, cookie, epoch, expected)
     if args.pressure:
         verify_pressure(deploy, cookie, expected)
+    if args.consumer or args.batch:
+        deploy.env["LIKEFLOW_S4_WRITES"] = "true"
+        deploy.stop()
+        serve(deploy, cookie)
+        if args.consumer:
+            verify_single(deploy, cookie, expected, serve, publish, topic_end, group_offset)
+        if args.batch:
+            verify_batch(deploy, cookie, expected, serve, publish, topic_end, group_offset)
+    if args.repair:
+        deploy.stop()
+        deploy.env["LIKEFLOW_S4_WRITES"] = "true"
+        serve(deploy, cookie)
+        verify_repair(deploy, cookie, expected, serve)
+        rollback_to_s3(deploy, cookie, expected, topic_end, group_offset)
+    if args.lost_reply or args.outages or args.partial_admission:
+        deploy.stop()
+        deploy.env["LIKEFLOW_S4_WRITES"] = "true"
+        serve(deploy, cookie)
+        if args.lost_reply:
+            assert gate is not None, "--lost-reply requires --response-gate-upstream"
+            verify_lost_reply(deploy, cookie, expected, gate, serve, topic_end)
+        if args.outages:
+            verify_outages(deploy, cookie, expected, topic_end)
+        if args.partial_admission:
+            verify_partial_admission(deploy, cookie, expected, serve)
 
 
 def initialize(deploy):
@@ -110,9 +140,17 @@ def broker_admin(deploy, *args):
                           capture_output=True, text=True, check=True, timeout=20).stdout
 
 
-def topic_end(deploy, topic):
+def group_offset(deploy):
+    progress = broker_admin(deploy, "consumerProgress", "-g", "thumb-subscription")
+    rows = [row.split() for row in progress.splitlines() if row.startswith("thumb-topic ")]
+    return int(rows[0][4]) if len(rows) == 1 else -1
+
+
+def topic_end(deploy, topic, missing_ok=False):
     status = broker_admin(deploy, "topicStatus", "-t", topic)
     rows = [row.split() for row in status.splitlines() if row.startswith("likeflow-s4-broker ")]
+    if not rows and missing_ok:
+        return 0
     assert len(rows) == 1, status
     return int(rows[0][3])
 
@@ -191,7 +229,7 @@ def verify_pressure(deploy, cookie, expected):
                       LIKEFLOW_S4_MAX_RETRIES="2")
     serve(deploy, cookie)
     dlq = "%DLQ%thumb-subscription"
-    before = topic_end(deploy, dlq)
+    before = topic_end(deploy, dlq, missing_ok=True)
     deploy.sql("UPDATE blog SET thumbCount=2147483647 WHERE id=201")
     try:
         assert deploy.change(cookie, 201, True) == (200, 0)
@@ -199,22 +237,20 @@ def verify_pressure(deploy, cookie, expected):
         assert deploy.redis("XLEN", stream) == 1
         assert deploy.change(prime, 201, True, expected=503) == (503, 50300)
         assert deploy.state(prime, 201, False) == 2147483647
-        until(lambda: topic_end(deploy, dlq) == before + 1, seconds=40)
+        until(lambda: topic_end(deploy, dlq, missing_ok=True) == before + 1, seconds=70)
         assert deploy.sql("SELECT COUNT(*) FROM thumb WHERE blogId=201") == "0"
         [(identifier, fields)] = deploy.redis("XRANGE", stream, "-", "+")
         fields = dict(zip(fields[::2], fields[1::2]))
         assert fields["like"] == "1"
         version = identifier.split("-")[0]
         assert deploy.redis("HGET", prefix + "meta", "published") == identifier
-    finally:
+    except BaseException:
         deploy.sql("UPDATE blog SET thumbCount=0 WHERE id=201")
+        raise
 
-    from datetime import datetime, timezone
-    time = datetime.fromtimestamp(int(fields["time"]) / 1000, timezone.utc).replace(tzinfo=None)
-    event = dict(userId=fields["user"], blogId=fields["blog"], type="INCR", eventTime=time.isoformat(),
-                 schemaVersion=1, epoch=epoch, version=version)
     start = monotonic()
-    publish(deploy, f"{epoch}:{version}", event)
+    maintenance(deploy, "repair-counts")
+    maintenance(deploy, "redrive", f"--likeflow.s4.redrive-version={version}")
     until(lambda: deploy.redis("XLEN", stream) == 0)
     assert deploy.state(cookie, 201, True) == 1
     assert deploy.change(cookie, 201, False) == (200, 0)
@@ -236,10 +272,21 @@ if __name__ == "__main__":
     parser.add_argument("--broker-compose", type=Path)
     parser.add_argument("--broker-project", default="likeflow-s4-probe")
     parser.add_argument("--pressure", action="store_true")
+    parser.add_argument("--consumer", action="store_true")
+    parser.add_argument("--batch", action="store_true")
+    parser.add_argument("--repair", action="store_true")
+    parser.add_argument("--outages", action="store_true")
+    parser.add_argument("--lost-reply", action="store_true")
+    parser.add_argument("--partial-admission", action="store_true")
+    parser.add_argument("--response-gate-upstream", type=int, help="Broker host port behind proxy on 41011")
     arguments = parser.parse_args()
     arguments.logs.mkdir(parents=True, exist_ok=True)
     deployment = Deployment(arguments)
     try:
-        verify(deployment)
+        if arguments.response_gate_upstream:
+            with ResponseGate(41011, arguments.response_gate_upstream).run() as gate:
+                verify(deployment, gate)
+        else:
+            verify(deployment)
     finally:
         deployment.stop()

@@ -1,16 +1,24 @@
 # LikeFlow
 
-LikeFlow 在 Redis 实时维护点赞关系，用定时封片把净变化刷到 MySQL。运行需要 Java 21、MySQL 8.4、Redis 7.4 和持久数据卷。部署一个应用实例。按已有用户 ID 登录仅用于受控演示，应用默认监听回环地址。
+LikeFlow 在 Redis 实时维护点赞状态，通过 RocketMQ 投递到 MySQL。运行需要 Java 21、MySQL 8.4、Redis 7.4 和 RocketMQ 5.5.0。单机部署运行一个应用实例，默认监听回环地址。按已有用户 ID 登录用于受控演示。
 
 ## 从空库运行
 
-设置并导出 `MYSQL_ROOT_PASSWORD` 后执行 `docker compose up -d --wait`。默认端口为 MySQL 33316、Redis 36379。Compose 的 Redis 使用 AOF always、noeviction、默认 256 MiB 内存上限和持久卷。按真实数据量调整 `LIKEFLOW_REDIS_MAXMEMORY`，为 Session、积压、AOF 重写和宿主内存留出余量。使用外部实例时配置同等持久化，允许应用执行 Redis `CONFIG GET`、`INFO persistence` 和 `WAITAOF`，以及前缀内的读写和 Lua。MySQL 保持持久事务提交。卷和备份应成对管理。
+设置并导出 `MYSQL_ROOT_PASSWORD`。Redis 使用 AOF always、noeviction、持久卷和默认 256 MiB 内存上限。MySQL、Redis 和 Broker 都使用持久卷。
 
-以管理员连接 MySQL 创建库、按需导入演示种子。密码占位符需替换为实际值。
+```sh
+docker compose up -d --wait
+docker compose -p likeflow-s4-mq -f compose.rocketmq.yaml up -d
+docker compose -p likeflow-s4-mq -f compose.rocketmq.yaml exec -T broker \
+  sh mqadmin updateTopic -n namesrv:9876 -c LikeFlowS4 -t thumb-topic -r 1 -w 1
+```
+
+等 Broker 注册后创建主题，以 `create topic ... success` 确认。MySQL、Redis 对宿主分别开放 33316、36379。NameServer 和 Broker 对宿主分别开放 49876、41011。Broker 使用同步刷盘。每套隔离环境准备独立的 MySQL schema、Redis、Broker 和 HTTP 端口。
 
 ```sh
 mysql -h127.0.0.1 -P33316 -uroot -p -e 'CREATE DATABASE likeflow'
 mysql -h127.0.0.1 -P33316 -uroot -p likeflow < sql/create_table.sql
+mysql -h127.0.0.1 -P33316 -uroot -p likeflow < sql/upgrade_s4.sql
 # 可选。仅在空库执行一次。
 mysql -h127.0.0.1 -P33316 -uroot -p likeflow < sql/seed.sql
 ```
@@ -20,7 +28,8 @@ CREATE USER 'likeflow'@'%' IDENTIFIED BY '<应用密码>';
 GRANT SELECT ON likeflow.* TO 'likeflow'@'%';
 GRANT UPDATE ON likeflow.blog TO 'likeflow'@'%';
 GRANT INSERT, DELETE ON likeflow.thumb TO 'likeflow'@'%';
-GRANT INSERT, UPDATE ON likeflow.thumb_flush_slice TO 'likeflow'@'%';
+GRANT INSERT, UPDATE ON likeflow.thumb_event_watermark TO 'likeflow'@'%';
+GRANT INSERT, UPDATE, DELETE ON likeflow.thumb_active_epoch TO 'likeflow'@'%';
 ```
 
 ```sh
@@ -31,73 +40,55 @@ export LIKEFLOW_TEST_PASSWORD="$MYSQL_ROOT_PASSWORD"
 
 export LIKEFLOW_DB_URL=jdbc:mysql://127.0.0.1:33316/likeflow
 export LIKEFLOW_DB_USER=likeflow
-# 安全设置并导出 LIKEFLOW_DB_PASSWORD。
-# 首次导入时生成并保存。日常重启从部署配置加载已保存的值。
-export LIKEFLOW_S3_EPOCH=$(uuidgen | tr '[:upper:]' '[:lower:]')
-export LIKEFLOW_S3_WRITES=false
-java -jar target/likeflow-3.0.0.jar --spring.main.web-application-type=none --likeflow.s3.action=initialize
-java -jar target/likeflow-3.0.0.jar
-```
-
-记录并在每次普通启动时复用 `LIKEFLOW_S3_EPOCH`。初始化从 MySQL 一致快照全量写入并校验新世代。初始化失败后保持停写，定位故障后以新的 UUID 重做。普通启动检查 Redis 世代和 MySQL 水位，先恢复遗留片，再进入实时读写。用 `LIKEFLOW_S3_WRITES=true` 重启唯一实例启用写入。其他环境变量见 [.env.example](.env.example)。
-
-`verify` 在专用 schema 中建表、准备存量，用生产初始化入口导入随机 epoch，再以该 epoch 启动 HTTP 服务。默认测试覆盖会话、错误码、大 ID、跨批次列表、真实 Lua 赞撤和并发冲突，排空后核对明细与计数。测试账号需能建删测试库和读写其中的表，Redis 使用上述持久化配置。跨版本会话、故障恢复和回退由真实 Jar 验收。
-
-## 日常重启与所有者切换
-
-### S4 开发验收环境
-
-S4 单事件路径可用 `LIKEFLOW_THUMB_MODE=s4` 在独立部署中试跑。当前默认仍为 S3。S4 使用固定 `thumb-topic` 和 `thumb-subscription`。请让每套隔离环境使用独立 Broker、MySQL schema、Redis 卷和 HTTP 端口。
-
-```bash
-docker compose -p likeflow-s4-mq -f compose.rocketmq.yaml up -d
-docker compose -p likeflow-s4-mq -f compose.rocketmq.yaml exec -T broker \
-  sh mqadmin updateTopic -n namesrv:9876 -c LikeFlowS4 -t thumb-topic -r 1 -w 1
-```
-
-NameServer 对宿主开放 `127.0.0.1:49876`，Broker 地址为 `127.0.0.1:41011`，使用持久卷和同步刷盘。应用默认连接该 NameServer，也可显式设置 `LIKEFLOW_S4_NAMESERVER`。部署配置面向本机 Jar 验收。
-
-首次启动时，等 Broker 注册后执行 `updateTopic`，以输出中的 `create topic ... success` 确认主题创建成功。隔离 Broker 可以用 `./mvnw -B -ntp -Dtest=RocketMqProbeIT test` 验证生产确认、重试和死信。探针使用固定业务组，连接地址通过 `LIKEFLOW_TEST_NAMESERVER` 设置。另设 `LIKEFLOW_TEST_SERVER`、`LIKEFLOW_TEST_USER`、`LIKEFLOW_TEST_PASSWORD` 指向可建删测试 schema 的隔离 MySQL。
-
-试跑已有数据前，按 S3 流程停止新写、等待在途、排空并对账，然后停止 S3 Jar。将 `sql/upgrade_s4.sql` 应用到已核对的 schema，给应用账号 `thumb_active_epoch` 和 `thumb_event_watermark` 的 SELECT、INSERT、UPDATE 权限，沿用原库和 Redis Session 配置。生成新的 `LIKEFLOW_S4_EPOCH`，先用关闭写入的环境初始化，再启动只读验收。
-
-```bash
-export LIKEFLOW_THUMB_MODE=s4 LIKEFLOW_S4_WRITES=false
+# 导出 LIKEFLOW_DB_PASSWORD。首次初始化时生成并保存 epoch。
 export LIKEFLOW_S4_EPOCH=$(uuidgen | tr '[:upper:]' '[:lower:]')
-java -jar target/likeflow-3.0.0.jar --spring.main.web-application-type=none --likeflow.s4.action=initialize
-java -jar target/likeflow-3.0.0.jar
+export LIKEFLOW_S4_WRITES=false
+java -jar target/likeflow-4.0.0.jar --spring.main.web-application-type=none --likeflow.s4.action=initialize
+java -jar target/likeflow-4.0.0.jar
 ```
 
-用原 Cookie 核对列表、详情和存量大 ID 关系后，可以受控重启并设置 `LIKEFLOW_S4_WRITES=true`。HTTP 成功对应 Redis 本地 AOF 确认，计数读取 MySQL 已提交值。初始化 epoch 应随部署配置保存，同卷重启使用该值。
+核对存量、详情和列表后，受控重启并设置 `LIKEFLOW_S4_WRITES=true`。日常同卷重启复用已经保存的 `LIKEFLOW_S4_EPOCH`。初始化失败后检查持久卷和数据库再以新 epoch 重做。会话保留原 `SESSION` Cookie、序列化和独立命名空间。配置见 [.env.example](.env.example)。
 
-### S3 同卷重启
+## 确认、积压与恢复
 
-日常重启先停原进程，在相同 MySQL、Redis 卷、Session 配置及已保存的 epoch 上，以 `serve` 模式启动唯一实例。已提交但尚未清理的队首会按处理标记跳过业务更新，清理后才开放个人读写。维护模式下个人读在恢复后可用，写闸保持关闭。
+- Lua 同时判重、更新个人态和记录待发事件。Redis 本地 AOF 确认后 HTTP 返回成功。MySQL 的 `thumbCount` 来自最近提交，可能滞后于个人态。
+- 固定业务主题 `thumb-topic` 和消费组 `thumb-subscription`。发送端每次最多同步发送 128 条，Broker 确认后推进发布游标。待发记录保留到 MySQL 水位确认覆盖。消费按组合键版本淘汰重复和旧消息，撤销保留水位。点赞明细、水位和计数在同一事务提交。
+- 默认待结算上限 10,000 条或最旧 30 秒，达到任一阈值就拒绝新写。可通过 `LIKEFLOW_S4_MAX_PENDING`、`LIKEFLOW_S4_MAX_AGE_MILLIS` 设置。默认回调批大小为 16，可通过 `LIKEFLOW_S4_CONSUME_BATCH_SIZE` 在 1 到 32 之间调整。
+- 客户端超时或收到 `50301` 后，先停止对该关系的并发操作并查询当前状态，再决定是否重试。持久化确认结果未知会关闭写入，核验 AOF、消息和水位后受控重启。物理掉电保障取决于本地存储兑现 fsync。
 
-退役 epoch 的两端水位可能仍然自洽，启动校验无法识别这种误配。部署时记录当前 epoch 和退役清单，切换前核对配置。是否自动阻断退役 epoch 仍待决定。
+### 对账与死信重驱
 
-### 从 v2 升级与回退
-
-1. 停止赞撤流量和直接 SQL 写入，等待在途请求及数据库事务结束，关闭旧 Jar。执行 `sql/reconcile.sql`，预期零行。备份 MySQL 和 Redis，保留原 Redis 卷、Session 命名空间和 Cookie 配置。
-2. 应用 v3 建表 SQL，更新应用账号权限和 Redis AOF/内存配置。生成新世代，执行上面的初始化命令。保持写闸关闭，读列表和详情核对已有关系、空关系、匿名状态、大 ID 和原 Cookie。v2 的缓存字段可能含负状态且会过期，迁移数据来自 MySQL 明细。
-3. 开写后先用少量已知赞撤验证即时状态。等待 MySQL 追平并对账，再开放正常流量。
-4. 回退时先停流，等在途结束，重启 v3 并设置 `LIKEFLOW_S3_WRITES=false`。该模式会尽快封存和刷完最后一片。用以下命令查进度，去掉 `--status` 执行排空及全量对账。
+停止入口写入并等在途结束。应用可用 `LIKEFLOW_S4_WRITES=false` 启动，继续发布、消费和结算。运行下列命令核对待发、组位点和独立关系预期。预期文件每行包含以 TAB 分隔的十进制 userId 和 blogId。脚本使用客户端配置提供的 MySQL 和 Redis 凭据。
 
 ```sh
-python3 scripts/reconcile_s3.py --db likeflow --epoch "$LIKEFLOW_S3_EPOCH" --status
-python3 scripts/reconcile_s3.py --db likeflow --epoch "$LIKEFLOW_S3_EPOCH"
+python3 scripts/reconcile_s4.py --db likeflow --epoch "$LIKEFLOW_S4_EPOCH" --status
+docker compose -p likeflow-s4-mq -f compose.rocketmq.yaml exec -T broker \
+  sh mqadmin consumerProgress -n namesrv:9876 -g thumb-subscription
+python3 scripts/reconcile_s4.py --db likeflow --epoch "$LIKEFLOW_S4_EPOCH" --expected expected.tsv
 ```
 
-脚本使用 `mysql` 和 `redis-cli` 的客户端配置和凭据。可用 `--expected` 提供每行 `userId<TAB>blogId` 的独立预期集合。回退须等 `drained=true`、关系和计数核对通过，随后停止 v3，用同一 DB 和 Session 卷启动 v2，再恢复入口。队列未排空或水位冲突时保持维护状态，保留原卷和处理标记。下次升级使用新世代。
+线上定时作业报告已稳态的差异。需要修改数据时，在停止入口与服务进程后使用以下单次命令，保持 `LIKEFLOW_S4_WRITES=false`。
 
-若重新挂载旧备份或卷受损，先进行人工核对。DB 中的唯一片标记用于重放和查账，运维期间应保留。物理断电后的持久性取决于存储兑现本地 fsync。进程强杀验证使用同一个完好卷。
+| `--likeflow.s4.action` | 用途 |
+| --- | --- |
+| `reconcile` | 核对 Redis 个人态、版本、MySQL 水位、明细和博客计数。有差异或仍有待结算记录时退出失败。 |
+| `repair-counts` | 按真实明细校正博客计数。适用于计数漂移阻挡消费、尚有待结算事件的维护窗口。 |
+| `redrive` | 指定 `--likeflow.s4.redrive-version=<原版本>`，从活跃 epoch 的已发布待结算记录重发原事件。核对 `%DLQ%thumb-subscription` 的来源、逻辑键和正文后使用。也可在只读服务运行时另起此命令。 |
+| `repair` | 在已排空且来源可信时校正计数，并为关系或水位差异登记更高版本的补偿。启动只读服务结算，再执行独立对账。 |
+| `retire` | 已排空、对账一致且服务停止后，退役该 S4 epoch。 |
 
-## 可见性与故障
+```sh
+export LIKEFLOW_S4_WRITES=false
+java -jar target/likeflow-4.0.0.jar --spring.main.web-application-type=none --likeflow.s4.action=reconcile
+```
 
-- Lua 同时判重、更新个人状态和记录净变化。本地 AOF 确认后 API 才成功。成功后的列表与详情读取 Redis 状态，后续相反操作仍可改变结果。MySQL `thumbCount` 返回最近已提交计数，和 `hasThumb` 可以来自不同时间。
-- 默认首写起 10 秒或 512 个净关系封片，封片按序重放。默认最多 32 个未清理封片，或最旧工作达到 30 秒时拒绝新增受理。数据库故障时计数滞后可超过该阈值。
-- 客户端超时、刷盘确认失败和响应中断后，先停止同关系的并发操作并查询当前状态，再决定是否发送新操作。有 `50301` 时服务关写，需要检查 AOF/Redis 和水位，修复后受控重启。登录依赖 Redis，会话失败沿用 `500/50001`，匿名博客查询仍可访问 MySQL。
-- Session 的 Cookie 名仍为 `SESSION`，默认空闲 30 分钟，业务世代和 Session 键空间独立。DTO 中的大 ID 使用十进制字符串。
+Redis 目标缺失、个人态与目标不符、DB 水位领先等情况要保留现场并用独立预期核查。死信和重驱记录保留到 MySQL 及独立对账确认。
+
+### 从 S3 升级与回退
+
+1. 停止 S3 新写、等待在途。用原 S3 Jar、原 epoch 和 `LIKEFLOW_S3_WRITES=false` 排空封片，使用 `scripts/reconcile_s3.py --expected` 核对关系和计数，再停止 S3 Jar。保留原数据库及 Redis Session 卷。
+2. 应用 S4 增量 DDL 和上面的权限，创建并保存新 S4 epoch。初始化后以只读模式启动，核对原 Cookie 的列表、详情和存量大 ID 后放流。
+3. 回退时先停 S4 新写，排空并核对 Redis、MySQL、RocketMQ 位点和重驱证据。停止 S4 并运行 `retire`。从已对账的 MySQL 库初始化**新 S3 epoch**，使用原 S3 Jar 和原 Session 卷。核对原 Cookie 后再启写。再次升级时生成新 S4 epoch。
 
 ## HTTP 接口
 
@@ -115,16 +106,15 @@ JSON 响应包含 `code`、`data`、`message`，成功业务码为 `0`。ID 返�
 
 ## 复测
 
-导入演示种子并启用写入后，运行 `python3 scripts/smoke.py`。使用 `--phase before-restart --cookie-file` 与 `--phase after-restart --cookie-file` 可复用两个 Cookie，检查重启前后状态。脚本先验证即时个人状态，再等待计数追平。
-
-以下操作需要独立的 `likeflow-s3-*` Compose 项目，导出其 MySQL 管理员凭据、宿主端口和 Java 21 环境。验收脚本创建独立测试 schema，可保存故障证据。
+默认 Maven 回归在独立 schema 验证旧表、Cookie 和 Redis 契约。RocketMQ 探针使用固定业务组，仅连接隔离 Broker。连接可通过 `LIKEFLOW_TEST_NAMESERVER` 指定。
 
 ```sh
-python3 scripts/verify_s3.py --project likeflow-s3-check --jar target/likeflow-3.0.0.jar --logs /tmp/likeflow-check
-python3 scripts/verify_s3.py --project likeflow-s3-check --jar target/likeflow-3.0.0.jar --faults --logs /tmp/likeflow-faults
-python3 scripts/verify_s3.py --project likeflow-s3-check --jar target/likeflow-3.0.0.jar --empty --logs /tmp/likeflow-empty
+./mvnw -B -ntp -Dtest=RocketMqProbeIT test
+python3 scripts/verify_s4.py --project likeflow-s4-data --jar target/likeflow-4.0.0.jar \
+  --s3-jar /path/to/likeflow-3.0.0.jar --logs /tmp/likeflow-s4 \
+  --broker-compose compose.rocketmq.yaml --broker-project likeflow-s4-mq
 ```
 
-在第一条命令加 `--baseline <v2.0.0.jar> --previous-v3 <原v3.0.0.jar> --smoke`，可验证原 v2 Cookie 迁移、原 v3 提交后强杀、候选 Jar 接管队首，以及排空后回退 v2。脚本检查队首、水位、原标记、明细、计数及独立预期关系。使用 `--batch` 在单独的 schema 验证多博客 CASE、同博客净零、缺失明细与越界计数触发整片回滚。故障组会暂停专用容器并临时修改其 Redis ACL。
+验收脚本创建隔离 schema。使用 `--consumer` 验证重投与单条崩溃窗口，`--batch` 验证真实批事务回滚，`--pressure --repair` 验证压力闸、死信重驱、对账修复及真实 S3 回退。为各次验收准备独立 Broker 卷，避免前一轮待重试消息干扰位点断言。
 
-`scripts/benchmark_s3.py` 复用原负载的 1,000 个用户、100 个博客、种子 42。默认 1/8/32 并发、读/写/混合、均匀/单博客热点、三轮，测量 120 秒。以 `--workload`、`--pattern`、`--concurrency`、`--seconds` 和 `--rounds` 选择组合。对照运行传入 `--sync --baseline-source <干净的v2.0.0目录>` 和对应 Jar，使用 v2 Compose 默认 AOF everysec 环境。v3 环境保持 AOF always。逐组报告 HTTP 受理率、实际 DB 变更、完整片数、最旧片龄、确认至提交延迟和停流后的追平时间。两版本顺序运行，测量之外建库、预登录、排空和对账。
+`scripts/benchmark_s4.py` 沿用 1,000 个用户、100 个博客和随机种子 42，可选择均匀热点分布、并发、预热与时长。记录 HTTP 受理、MySQL 实际明细修改、待结算峰值和追平时间。

@@ -12,17 +12,22 @@ import org.apache.rocketmq.common.message.Message;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import redis.clients.jedis.StreamEntryID;
 import redis.clients.jedis.resps.StreamEntry;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
 
 @Component
 @Slf4j
 @RequiredArgsConstructor
 @ConditionalOnProperty(name = "likeflow.thumb-mode", havingValue = "s4")
 public class ThumbOutbox {
+    private static final int PUBLISH_BATCH_SIZE = 128;
+
     private final ThumbMqState state;
     private final ThumbMqSettings settings;
     private final ThumbConsumerConfig rocket;
@@ -36,8 +41,8 @@ public class ThumbOutbox {
         }
         try {
             consumer.requireActive(false);
-            publish();
             settle();
+            publish();
         } catch (ThumbConsumer.InactiveEpochException error) {
             state.stopWrites();
             log.warn("Skipped S4 publishing for inactive epoch {}", settings.epoch());
@@ -52,27 +57,67 @@ public class ThumbOutbox {
             if (cursor == null || jedis.hexists(state.key("meta"), "inFlight")) {
                 throw new IllegalStateException("S4 outbox not ready");
             }
-            var next = jedis.xrange(state.key("outbox"), "(" + cursor, "+", 32);
+            var next = jedis.xrange(state.key("outbox"), "(" + cursor, "+", PUBLISH_BATCH_SIZE);
             if (!next.isEmpty()) {
                 state.barrier(jedis);
             }
             return next;
         });
-        for (var entry : entries) {
-            var event = event(entry, settings.epoch());
-            event.validate();
-            var result = rocket.producer().send(new Message(ThumbConsumerConfig.TOPIC, null,
-                    event.key(), json.writeValueAsBytes(event)));
-            if (result.getSendStatus() != SendStatus.SEND_OK) {
-                throw new IllegalStateException("Unconfirmed S4 publish " + event.key() + " " + result.getSendStatus());
-            }
-            state.redis(jedis -> {
-                jedis.hset(state.key("meta"), "published", entry.getID().toString());
-                ThumbMqState.confirm(jedis);
-                return null;
-            });
-            log.debug("Published S4 event key={} messageId={}", event.key(), result.getMsgId());
+        if (entries.isEmpty()) {
+            return;
         }
+        var messages = new ArrayList<Message>(entries.size());
+        for (var entry : entries) {
+            messages.add(message(event(entry, settings.epoch())));
+        }
+        String messageIds = send(messages);
+        String last = entries.getLast().getID().toString();
+        state.redis(jedis -> {
+            jedis.hset(state.key("meta"), "published", last);
+            ThumbMqState.confirm(jedis);
+            return null;
+        });
+        log.debug("Published S4 events through={} count={} messageIds={}", last, entries.size(), messageIds);
+    }
+
+    public void redrive(long version) throws Exception {
+        if (version < 1 || settings.writes()) {
+            throw new IllegalArgumentException("Redrive requires a positive version and writes disabled");
+        }
+        consumer.requireActive(false);
+        var entry = state.redis(jedis -> {
+            var id = new StreamEntryID(version, 0);
+            var meta = jedis.hgetAll(state.key("meta"));
+            if (!"1".equals(meta.get("ready")) || meta.containsKey("inFlight")
+                    || id.compareTo(new StreamEntryID(meta.get("published"))) > 0) {
+                throw new IllegalArgumentException("Redrive requires a published event in the active outbox");
+            }
+            var entries = jedis.xrange(state.key("outbox"), id, id);
+            if (entries.isEmpty()) {
+                throw new IllegalArgumentException("No retained outbox event at version " + version);
+            }
+            state.barrier(jedis);
+            return entries.getFirst();
+        });
+        var event = event(entry, settings.epoch());
+        event.validate();
+        rocket.startProducer();
+        log.info("Redrove S4 event key={} group={} messageId={}", event.key(), ThumbConsumerConfig.GROUP, send(List.of(message(event))));
+    }
+
+    private Message message(ThumbEvent event) throws Exception {
+        event.validate();
+        return new Message(ThumbConsumerConfig.TOPIC, null, event.key(), json.writeValueAsBytes(event));
+    }
+
+    private String send(List<Message> messages) throws Exception {
+        var result = messages.size() == 1
+                ? rocket.producer().send(messages.getFirst()) : rocket.producer().send(messages);
+        if (result.getSendStatus() != SendStatus.SEND_OK) {
+            throw new IllegalStateException("Unconfirmed S4 publish from " + messages.getFirst().getKeys()
+                    + " size=" + messages.size() + " " + result.getSendStatus());
+        }
+        return result.getMsgId();
     }
 
     private void settle() {
@@ -80,11 +125,13 @@ public class ThumbOutbox {
             String cursor = jedis.hget(state.key("meta"), "published");
             return jedis.xrange(state.key("outbox"), "-", cursor, 128);
         });
-        var covered = entries.stream().filter(entry -> consumer.covered(event(entry, settings.epoch())))
-                .map(StreamEntry::getID).toList();
+        var events = entries.stream().map(entry -> event(entry, settings.epoch())).toList();
+        var versions = consumer.covered(events);
+        var covered = entries.stream().map(StreamEntry::getID)
+                .filter(id -> versions.contains(id.getTime())).toList();
         if (!covered.isEmpty()) {
             state.redis(jedis -> jedis.xdel(state.key("outbox"),
-                    covered.toArray(redis.clients.jedis.StreamEntryID[]::new)));
+                    covered.toArray(StreamEntryID[]::new)));
         }
     }
 

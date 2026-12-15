@@ -68,7 +68,8 @@ class MySqlApiTest {
                 statement.executeUpdate("UPDATE blog SET thumbCount=1 WHERE id=201");
             }
             try (var ignored = new SpringApplicationBuilder(LikeFlowApplication.class).run(
-                    "--spring.main.web-application-type=none", "--likeflow.s3.action=initialize",
+                    "--spring.main.web-application-type=none", "--likeflow.thumb-mode=s3",
+                    "--likeflow.s3.action=initialize",
                     "--likeflow.s3.writes=false", "--likeflow.s3.epoch=" + EPOCH,
                     "--spring.datasource.url=" + SERVER + "/" + SCHEMA,
                     "--spring.datasource.username=" + USER, "--spring.datasource.password=" + PASSWORD)) {
@@ -79,6 +80,7 @@ class MySqlApiTest {
         properties.add("spring.datasource.username", () -> USER);
         properties.add("spring.datasource.password", () -> PASSWORD);
         properties.add("spring.session.redis.namespace", () -> "likeflow:test:" + SCHEMA);
+        properties.add("likeflow.thumb-mode", () -> "s3");
         properties.add("likeflow.s3.epoch", () -> EPOCH);
         properties.add("likeflow.s3.writes", () -> true);
         properties.add("likeflow.s3.slice-millis", () -> 250);

@@ -1,5 +1,5 @@
 local meta, stream, target, user = unpack(KEYS)
-local blog, userId, like, maxPending, maxAge = unpack(ARGV)
+local blog, userId, like, maxPending, maxAge, expected = unpack(ARGV)
 if redis.call('HGET', meta, 'ready') ~= '1' or redis.call('HEXISTS', meta, 'inFlight') == 1 then
     return 0
 end
@@ -22,7 +22,11 @@ if (present and present ~= '1') or (prior and not string.match(prior, '^%d+:[01]
         or (present and (not prior or string.sub(prior, -1) ~= '1')) then
     return redis.error_reply('S4 target and personal state disagree')
 end
-if (present == '1') == (like == '1') then
+if expected then
+    if prior ~= expected then
+        return -1
+    end
+elseif (present == '1') == (like == '1') then
     return -1
 end
 redis.call('HINCRBY', meta, 'sequence', 1)
