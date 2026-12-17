@@ -52,17 +52,26 @@ public class ThumbOutbox {
     }
 
     private void publish() throws Exception {
-        var entries = state.redis(jedis -> {
-            String cursor = jedis.hget(state.key("meta"), "published");
-            if (cursor == null || jedis.hexists(state.key("meta"), "inFlight")) {
-                throw new IllegalStateException("S4 outbox not ready");
+        var page = state.redis(jedis -> {
+            String meta = state.key("meta");
+            String cursor = jedis.hget(meta, "published");
+            if (cursor == null) {
+                throw new IllegalStateException("S4 outbox not initialized");
             }
-            var next = jedis.xrange(state.key("outbox"), "(" + cursor, "+", PUBLISH_BATCH_SIZE);
-            if (!next.isEmpty()) {
+            // EXEC samples eligibility and the page without interleaving an admission.
+            try (var tx = jedis.multi()) {
+                var current = tx.hget(meta, "published");
+                var unfinished = tx.hexists(meta, "inFlight");
+                var next = tx.xrange(state.key("outbox"), "(" + cursor, "+", PUBLISH_BATCH_SIZE);
+                tx.exec();
+                if (unfinished.get() || !cursor.equals(current.get()) || next.get().isEmpty()) {
+                    return new Page(cursor, List.of());
+                }
                 state.barrier(jedis);
+                return new Page(cursor, next.get());
             }
-            return next;
         });
+        var entries = page.entries();
         if (entries.isEmpty()) {
             return;
         }
@@ -73,12 +82,20 @@ public class ThumbOutbox {
         String messageIds = send(messages);
         String last = entries.getLast().getID().toString();
         state.redis(jedis -> {
-            jedis.hset(state.key("meta"), "published", last);
-            ThumbMqState.confirm(jedis);
+            var advanced = jedis.eval("""
+                    if redis.call('HGET', KEYS[1], 'published') ~= ARGV[1] then return 0 end
+                    redis.call('HSET', KEYS[1], 'published', ARGV[2])
+                    return 1
+                    """, List.of(state.key("meta")), List.of(page.cursor(), last));
+            if (Long.valueOf(1).equals(advanced)) {
+                ThumbMqState.confirm(jedis);
+            }
             return null;
         });
         log.debug("Published S4 events through={} count={} messageIds={}", last, entries.size(), messageIds);
     }
+
+    private record Page(String cursor, List<StreamEntry> entries) {}
 
     public void redrive(long version) throws Exception {
         if (version < 1 || settings.writes()) {

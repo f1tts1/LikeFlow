@@ -17,6 +17,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.StreamEntryID;
 
+import java.util.List;
 import java.util.Map;
 
 @Component
@@ -41,25 +42,27 @@ class ThumbMqStartup implements ApplicationRunner {
                 """, Boolean.class))) {
             throw new IllegalStateException("S4 requires durable MySQL commits");
         }
-        if ("initialize".equals(settings.action())) {
-            initialize();
-            return;
-        }
         if (!"serve".equals(settings.action())) {
-            maintenance(args);
+            if (!reconcile.exclusive(() -> maintenance(args))) {
+                throw new IllegalStateException("Another S4 maintenance operation is active");
+            }
             return;
         }
+        verifyEpoch(false);
+        rocket.start();
+        state.start();
+        log.info("S4 ready epoch={} writes={}", settings.epoch(), settings.writes());
+    }
+
+    private void verifyEpoch(boolean recover) {
         consumer.requireActive(false);
         long committed = jdbc.queryForObject("""
                 SELECT COALESCE(MAX(version),0) FROM thumb_event_watermark WHERE epoch=?
                 """, Long.class, settings.epoch());
         state.redis(jedis -> {
-            jedisReady(jedis, committed);
+            jedisReady(jedis, committed, recover);
             return null;
         });
-        rocket.start();
-        state.start();
-        log.info("S4 ready epoch={} writes={}", settings.epoch(), settings.writes());
     }
 
     private void maintenance(ApplicationArguments args) throws Exception {
@@ -67,6 +70,22 @@ class ThumbMqStartup implements ApplicationRunner {
             throw new IllegalStateException("Close S4 writes before maintenance");
         }
         switch (settings.action()) {
+            case "initialize" -> initialize();
+            case "recover" -> {
+                verifyEpoch(true);
+                var report = reconcile.inspect();
+                if (!report.unsafe().isEmpty()) {
+                    throw new IllegalStateException("S4 state still requires inspection");
+                }
+                state.redis(jedis -> {
+                    if (jedis.hexists(state.key("meta"), "closed") && !report.clean()) {
+                        throw new IllegalStateException("Reconcile the closed epoch before reopening");
+                    }
+                    jedis.hdel(state.key("meta"), "closed");
+                    state.barrier(jedis);
+                    return null;
+                });
+            }
             case "reconcile" -> {
                 if (!reconcile.inspect().clean()) {
                     throw new IllegalStateException("S4 reconciliation found differences or pending events");
@@ -86,22 +105,24 @@ class ThumbMqStartup implements ApplicationRunner {
         }
     }
 
-    private void jedisReady(Jedis jedis, long committed) {
+    private void jedisReady(Jedis jedis, long committed, boolean recover) {
         state.verifyRedis(jedis);
         String meta = state.key("meta");
         String outbox = state.key("outbox");
         if (!"1".equals(jedis.hget(meta, "ready")) || !"stream".equals(jedis.type(outbox))) {
             throw new IllegalStateException("S4 Redis epoch not initialized");
         }
-        long sequence = Long.parseLong(jedis.hget(meta, "sequence"));
-        String published = jedis.hget(meta, "published");
+        var snapshot = jedis.hgetAll(meta);
+        long sequence = Long.parseLong(snapshot.get("sequence"));
+        String published = snapshot.get("published");
         if (sequence < committed || new StreamEntryID(published).getTime() > sequence) {
             throw new IllegalStateException("S4 Redis sequence disagrees with durable watermarks");
         }
-        String unfinished = jedis.hget(meta, "inFlight");
-        if (unfinished != null) {
+        String unfinished = snapshot.get("inFlight");
+        if (recover && unfinished != null) {
             var id = new StreamEntryID(unfinished);
-            if (id.getTime() != sequence || id.getSequence() != 0) {
+            if (id.getTime() != sequence || id.getSequence() != 0 || committed >= sequence
+                    || new StreamEntryID(published).compareTo(id) >= 0) {
                 throw new IllegalStateException("Unrecognized S4 partial admission");
             }
             var partial = jedis.xrange(outbox, unfinished, unfinished, 1);
@@ -109,14 +130,21 @@ class ThumbMqStartup implements ApplicationRunner {
                 var event = ThumbOutbox.event(partial.getFirst(), settings.epoch());
                 event.validate();
                 String blog = event.blogId().toString();
-                jedis.hset(state.targetKey(event.userId()), blog, sequence + (event.liked() ? ":1" : ":0"));
-                if (event.liked()) {
-                    jedis.hset(state.userKey(event.userId()), blog, "1");
-                } else {
-                    jedis.hdel(state.userKey(event.userId()), blog);
+                var restored = jedis.eval("""
+                        if redis.call('HGET', KEYS[1], 'inFlight') ~= ARGV[1] then return 0 end
+                        redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
+                        if ARGV[4] == '1' then redis.call('HSET', KEYS[3], ARGV[2], '1')
+                        else redis.call('HDEL', KEYS[3], ARGV[2]) end
+                        return 1
+                        """, List.of(meta, state.targetKey(event.userId()), state.userKey(event.userId())),
+                        List.of(unfinished, blog, sequence + (event.liked() ? ":1" : ":0"),
+                                event.liked() ? "1" : "0"));
+                if (!Long.valueOf(1).equals(restored)) {
+                    throw new IllegalStateException("S4 recovery ownership changed");
                 }
             }
-            jedis.hdel(meta, "inFlight");
+            state.barrier(jedis);
+            state.finish(jedis, unfinished);
             log.warn("Recovered incomplete S4 admission id={} journaled={}", unfinished, !partial.isEmpty());
         }
         state.barrier(jedis);

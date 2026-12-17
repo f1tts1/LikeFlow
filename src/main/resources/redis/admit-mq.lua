@@ -1,7 +1,10 @@
 local meta, stream, target, user = unpack(KEYS)
 local blog, userId, like, maxPending, maxAge, expected = unpack(ARGV)
-if redis.call('HGET', meta, 'ready') ~= '1' or redis.call('HEXISTS', meta, 'inFlight') == 1 then
+if redis.call('HGET', meta, 'ready') ~= '1' or (not expected and redis.call('HEXISTS', meta, 'closed') == 1) then
     return 0
+end
+if redis.call('HEXISTS', meta, 'inFlight') == 1 then
+    return -2
 end
 if redis.call('TYPE', stream).ok ~= 'stream' then
     return redis.error_reply('S4 outbox missing')
@@ -40,5 +43,4 @@ if like == '1' then
 else
     redis.call('HDEL', user, blog)
 end
-redis.call('HDEL', meta, 'inFlight')
-return 1
+return id

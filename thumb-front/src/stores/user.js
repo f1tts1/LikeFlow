@@ -31,6 +31,17 @@ export const useUserStore = defineStore('user', {
         this.ready = true;
         return true;
       } catch (error) {
+        if (error.response?.data?.code === 40400) {
+          try {
+            const { data } = await userApi.getLoginUser();
+            if (data.code === 0) {
+              this.currentUser = data.data;
+              this.ready = true;
+            }
+          } catch {
+            // Keep identity unresolved until the next successful session query.
+          }
+        }
         this.error = error.response?.data?.message || '无法核实登录状态，请重试';
         return false;
       } finally {

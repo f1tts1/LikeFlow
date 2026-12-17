@@ -14,10 +14,12 @@ import redis.clients.jedis.exceptions.JedisException;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
 
 @Component
@@ -65,7 +67,7 @@ public class ThumbMqState {
         if (result == -1) {
             throw new ApiException(HttpStatus.CONFLICT, 40900, like ? "已点赞" : "尚未点赞");
         }
-        if (result == 0) {
+        if (result == 0 || result == -2) {
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 50300, "点赞积压或恢复中");
         }
     }
@@ -77,39 +79,73 @@ public class ThumbMqState {
         }
     }
 
+    private static final String FINISH = """
+            if redis.call('HGET', KEYS[1], 'inFlight') ~= ARGV[1] then return 0 end
+            return redis.call('HDEL', KEYS[1], 'inFlight')
+            """;
+
+    public void finish(Jedis jedis, String id) {
+        if ((Long) jedis.eval(FINISH, List.of(key("meta")), List.of(id)) < 1) {
+            throw new IllegalStateException("S4 admission ownership changed");
+        }
+    }
+
     private long admit(long user, long blog, boolean like, String expected) {
         var arguments = new ArrayList<>(List.of(Long.toString(blog), Long.toString(user), like ? "1" : "0",
                 Integer.toString(settings.maxPending()), Long.toString(settings.maxAgeMillis())));
         if (expected != null) {
             arguments.add(expected);
         }
-        return redis(jedis -> {
-            long status = (Long) jedis.eval(admit, List.of(key("meta"), key("outbox"), targetKey(user), userKey(user)),
-                    arguments);
-            if (status == 1) {
+        var keys = List.of(key("meta"), key("outbox"), targetKey(user), userKey(user));
+        long deadline = System.nanoTime() + Duration.ofMillis(100).toNanos();
+        do {
+            long status = redis(jedis -> {
+                Object result = jedis.eval(admit, keys, arguments);
+                if (result instanceof Long rejection) {
+                    return rejection;
+                }
                 confirm(jedis);
+                finish(jedis, (String) result);
+                return 1L;
+            });
+            if (status != -2) {
+                return status;
             }
-            return status;
-        });
+        } while (waitForAdmission(deadline));
+        return -2;
     }
 
     public List<Boolean> read(long user, List<Long> blogs) {
         if (!started) {
             throw unavailable();
         }
-        return redis(jedis -> {
-            var response = (List<?>) jedis.eval(read, List.of(key("meta"), userKey(user)),
-                    blogs.stream().map(String::valueOf).toList());
-            if (response == null) {
-                throw unavailable();
+        var keys = List.of(key("meta"), userKey(user));
+        var ids = blogs.stream().map(String::valueOf).toList();
+        long deadline = System.nanoTime() + Duration.ofMillis(25).toNanos();
+        do {
+            Object response = redis(jedis -> jedis.eval(read, keys, ids));
+            if (response instanceof List<?> statuses) {
+                return statuses.stream().map(value -> {
+                    if (value != null && !"1".equals(value)) {
+                        throw new IllegalStateException("Unexpected S4 status");
+                    }
+                    return value != null;
+                }).toList();
             }
-            return response.stream().map(value -> {
-                if (value != null && !"1".equals(value)) {
-                    throw new IllegalStateException("Unexpected S4 status");
-                }
-                return value != null;
-            }).toList();
-        });
+            if (response == null) {
+                break;
+            }
+        } while (waitForAdmission(deadline));
+        throw unavailable();
+    }
+
+    private static boolean waitForAdmission(long deadline) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0 || Thread.currentThread().isInterrupted()) {
+            return false;
+        }
+        LockSupport.parkNanos(Math.min(remaining, 1_000_000L));
+        return !Thread.currentThread().isInterrupted();
     }
 
     private static ApiException unavailable() {
@@ -126,6 +162,15 @@ public class ThumbMqState {
 
     public void stopWrites() {
         uncertain = true;
+    }
+
+    public void closeSharedGate() {
+        stopWrites();
+        redis(jedis -> {
+            jedis.hset(key("meta"), "closed", "1");
+            confirm(jedis);
+            return null;
+        });
     }
 
     public <T> T redis(Function<Jedis, T> work) {

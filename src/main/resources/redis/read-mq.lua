@@ -1,5 +1,8 @@
-if redis.call('HGET', KEYS[1], 'ready') ~= '1' or redis.call('HEXISTS', KEYS[1], 'inFlight') == 1 then
+if redis.call('HGET', KEYS[1], 'ready') ~= '1' then
     return nil
+end
+if redis.call('HEXISTS', KEYS[1], 'inFlight') == 1 then
+    return -2
 end
 local statuses = {}
 for offset = 1, #ARGV, 512 do

@@ -12,7 +12,7 @@ public record ThumbMqSettings(String epoch, boolean writes, String action, Strin
         if (epoch == null || !UUID.fromString(epoch).toString().equals(epoch)) {
             throw new IllegalArgumentException("S4 requires a canonical UUID epoch");
         }
-        if (!Set.of("serve", "initialize", "reconcile", "repair", "repair-counts", "redrive", "retire").contains(action)) {
+        if (!Set.of("serve", "initialize", "reconcile", "recover", "repair", "repair-counts", "redrive", "retire").contains(action)) {
             throw new IllegalArgumentException("Unsupported S4 action: " + action);
         }
         if (nameserver == null || nameserver.isBlank() || maxPending < 1 || maxAgeMillis < 1 || maxRetries < 1

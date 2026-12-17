@@ -7,6 +7,7 @@ import com.likeflow.thumb.service.mq.ThumbMqState;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -16,6 +17,8 @@ import redis.clients.jedis.Jedis;
 import redis.clients.jedis.exceptions.JedisDataException;
 import redis.clients.jedis.params.ScanParams;
 
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -33,20 +36,66 @@ class ThumbReconcileJob {
     private final ThumbMqSettings settings;
     private final ThumbConsumer consumer;
 
-    @Scheduled(cron = "${likeflow.s4.reconcile-cron:0 0 2 * * *}")
+    @Scheduled(fixedDelayString = "${likeflow.s4.reconcile-delay:60s}")
     public void run() {
         if (!state.started()) {
             return;
         }
+        var now = LocalDate.now();
+        String due = (LocalTime.now().getHour() >= 2 ? now : now.minusDays(1)).toString();
+        String meta = state.key("meta");
         try {
-            var result = inspect();
-            if (result.stable() && !result.unsafe().isEmpty()) {
-                state.stopWrites();
+            if (due.equals(state.redis(jedis -> jedis.hget(meta, "lastInspection")))) {
+                return;
             }
+            exclusive(() -> {
+                if (due.equals(state.redis(jedis -> jedis.hget(meta, "lastInspection")))) {
+                    return;
+                }
+                var result = inspect();
+                if (result.stable()) {
+                    if (!result.unsafe().isEmpty()) {
+                        state.closeSharedGate();
+                    }
+                    state.redis(jedis -> jedis.hset(meta, "lastInspection", due));
+                }
+            });
         } catch (IllegalStateException | NumberFormatException | JedisDataException error) {
-            state.stopWrites();
+            state.closeSharedGate();
             log.error("S4 reconciliation cannot establish trustworthy state; writes closed", error);
+        } catch (Exception error) {
+            log.warn("S4 inspection deferred", error);
         }
+    }
+
+    @FunctionalInterface
+    interface Operation {
+        void run() throws Exception;
+    }
+
+    boolean exclusive(Operation work) {
+        return Boolean.TRUE.equals(jdbc.execute((ConnectionCallback<Boolean>) connection -> {
+            try (var statement = connection.createStatement()) {
+                String lock = "CONCAT('lf:',LEFT(SHA2(DATABASE(),256),60))";
+                try (var result = statement.executeQuery("SELECT GET_LOCK(" + lock + ",0)")) {
+                    if (!result.next() || result.getInt(1) != 1) return false;
+                }
+                try {
+                    work.run();
+                    return true;
+                } catch (RuntimeException error) {
+                    throw error;
+                } catch (Exception error) {
+                    throw new IllegalStateException("S4 maintenance failed", error);
+                } finally {
+                    try (var result = statement.executeQuery("SELECT RELEASE_LOCK(" + lock + ")")) {
+                        if (!result.next() || result.getInt(1) != 1) {
+                            throw new IllegalStateException("S4 maintenance ownership lost");
+                        }
+                    }
+                }
+            }
+        }));
     }
 
     Report inspect() {

@@ -3,6 +3,7 @@
     <template v-if="userStore.isLoggedIn">
       <div class="user-info">
         <span class="username">{{ userStore.getUsername || '用户' + userStore.getUserId }}</span>
+        <button @click="goToLogin" class="login-btn">切换用户</button>
         <button @click="logout" class="logout-btn">退出</button>
       </div>
     </template>

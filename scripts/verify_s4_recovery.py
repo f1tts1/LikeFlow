@@ -194,6 +194,7 @@ def verify_partial_admission(deploy, cookie, expected, serve):
     deploy.compose("kill", "-s", "SIGKILL", "redis", stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     deploy.compose("up", "-d", "--wait", "redis", stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     assert deploy.redis("HGET", prefix + "meta", "inFlight") == unfinished
+    maintenance(deploy, "recover")
     serve(deploy, cookie)
     until(lambda: deploy.redis("XLEN", stream) == 0)
     assert deploy.state(cookie, 201, False) == 0

@@ -1,0 +1,9 @@
+**
+!deploy/
+!deploy/s5/
+!deploy/s5/*
+!target/
+!target/likeflow-5.0.0.jar
+!thumb-front/
+!thumb-front/dist/
+!thumb-front/dist/**

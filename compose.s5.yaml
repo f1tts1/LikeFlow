@@ -1,0 +1,52 @@
+x-app: &app
+  image: likeflow-s5-app:5.0.0
+  build:
+    context: .
+    dockerfile: deploy/s5/app.Dockerfile
+  cpus: ${LIKEFLOW_APP_CPUS:-1}
+  mem_limit: ${LIKEFLOW_APP_MEMORY:-1g}
+  environment:
+    JAVA_TOOL_OPTIONS: ${LIKEFLOW_JAVA_TOOL_OPTIONS:-}
+    LIKEFLOW_BIND_ADDRESS: 0.0.0.0
+    LIKEFLOW_DB_URL: jdbc:mysql://mysql:3306/likeflow
+    LIKEFLOW_DB_USER: likeflow
+    LIKEFLOW_DB_PASSWORD: ${LIKEFLOW_DB_PASSWORD:?Set LIKEFLOW_DB_PASSWORD}
+    LIKEFLOW_REDIS_HOST: redis
+    LIKEFLOW_REDIS_PORT: 6379
+    LIKEFLOW_S4_NAMESERVER: namesrv:9876
+    LIKEFLOW_S4_EPOCH: ${LIKEFLOW_S4_EPOCH:?Set LIKEFLOW_S4_EPOCH}
+    LIKEFLOW_S4_WRITES: ${LIKEFLOW_S4_WRITES:-false}
+    LOGGING_LEVEL_COM_LIKEFLOW_THUMB_LISTENER_THUMB: ${LIKEFLOW_CONSUMER_LOG_LEVEL:-INFO}
+    SPRING_PROFILES_ACTIVE: ${LIKEFLOW_PROFILE:-default}
+    SPRING_THREADS_VIRTUAL_ENABLED: ${LIKEFLOW_VIRTUAL_THREADS:-false}
+    SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: ${LIKEFLOW_POOL_SIZE:-8}
+    SPRING_DATA_REDIS_JEDIS_POOL_MAX_WAIT: 1s
+    SPRING_DATA_REDIS_JEDIS_POOL_MAX_ACTIVE: ${LIKEFLOW_POOL_SIZE:-8}
+  depends_on:
+    mysql:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    broker:
+      condition: service_started
+  healthcheck:
+    test: ["CMD-SHELL", "curl -fsS http://localhost:9199/api/ready"]
+    interval: 3s
+    timeout: 2s
+    retries: 30
+services:
+  app-a: *app
+  app-b: *app
+  broker:
+    command:
+      - sh
+      - -ec
+      - |
+        sed "s/^brokerIP1=.*/brokerIP1=$$(hostname -i | cut -d' ' -f1)/" /tmp/likeflow-broker.conf > /tmp/s5-broker.conf
+        exec sh mqbroker -c /tmp/s5-broker.conf
+  web:
+    build:
+      context: .
+      dockerfile: deploy/s5/web.Dockerfile
+    ports:
+      - "127.0.0.1:${LIKEFLOW_WEB_PORT:-8080}:80"
