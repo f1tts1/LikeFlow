@@ -3,6 +3,7 @@ package com.likeflow.thumb.listener.thumb;
 import com.likeflow.thumb.config.ThumbMqSettings;
 import com.likeflow.thumb.listener.thumb.msg.ThumbEvent;
 import com.likeflow.thumb.mapper.BlogMapper;
+import com.likeflow.thumb.monitoring.ThumbMetrics;
 import com.likeflow.thumb.mapper.ThumbMapper;
 import com.likeflow.thumb.mapper.ThumbMapper.Pair;
 import lombok.RequiredArgsConstructor;
@@ -12,6 +13,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -34,6 +38,7 @@ public class ThumbConsumer {
     private final ThumbMqSettings settings;
     private final ThumbMapper thumbs;
     private final BlogMapper blogs;
+    private final ThumbMetrics metrics;
 
     public void processBatch(List<ThumbEvent> events) {
         var grouped = new TreeMap<Pair, NavigableMap<Long, ThumbEvent>>(
@@ -61,6 +66,11 @@ public class ThumbConsumer {
             }
             return apply(grouped);
         });
+        var committedAt = Instant.now();
+        int active = (int) events.stream().filter(event -> settings.epoch().equals(event.epoch())).count();
+        metrics.committed(result.inserted(), result.deleted(), active - result.applied().size());
+        result.applied().forEach(event -> metrics.commitAge(
+                Duration.between(event.eventTime().toInstant(ZoneOffset.UTC), committedAt)));
         log.debug("S4 committed time={} pairs={} insert={} delete={} blogs={}",
                 System.currentTimeMillis(), grouped.size(), result.inserted(), result.deleted(), result.blogs());
     }
@@ -109,6 +119,7 @@ public class ThumbConsumer {
     }
 
     private BatchResult apply(Map<Pair, NavigableMap<Long, ThumbEvent>> grouped) {
+        var applied = new ArrayList<ThumbEvent>();
         var insert = new ArrayList<Pair>();
         var delete = new ArrayList<Pair>();
         var delta = new TreeMap<Long, Long>();
@@ -124,6 +135,7 @@ public class ThumbConsumer {
             if (latest.version() <= watermark.version()) {
                 continue;
             }
+            applied.add(latest);
             boolean exists = !jdbc.queryForList("""
                     SELECT id FROM thumb WHERE userId=? AND blogId=? FOR UPDATE
                     """, Long.class, pair.userId(), pair.blogId()).isEmpty();
@@ -140,7 +152,7 @@ public class ThumbConsumer {
         batchInsertThumbs(insert);
         delta.values().removeIf(value -> value == 0);
         batchUpdateBlogs(new LinkedHashMap<>(delta));
-        return new BatchResult(insert.size(), delete.size(), delta.size());
+        return new BatchResult(insert.size(), delete.size(), delta.size(), applied);
     }
 
     private Watermark lockWatermark(Pair pair) {
@@ -179,7 +191,7 @@ public class ThumbConsumer {
         }
     }
 
-    private record BatchResult(int inserted, int deleted, int blogs) {}
+    private record BatchResult(int inserted, int deleted, int blogs, List<ThumbEvent> applied) {}
 
     private record Watermark(long version, boolean liked) {}
 

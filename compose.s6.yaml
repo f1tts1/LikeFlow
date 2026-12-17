@@ -1,0 +1,53 @@
+x-monitored-app: &monitored-app
+  environment:
+    LIKEFLOW_MONITORING_ENABLED: "true"
+    LIKEFLOW_MANAGEMENT_PORT: 9200
+    LIKEFLOW_PROTECTION_CIRCUITS: ${LIKEFLOW_S6_CIRCUITS:-false}
+    SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT: 2000
+
+services:
+  app-a: *monitored-app
+  app-b: *monitored-app
+  prometheus:
+    image: quay.io/prometheus/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./deploy/s6/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/s6/monitoring/rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:${LIKEFLOW_PROMETHEUS_PORT:-9090}:9090"
+  alertmanager:
+    image: quay.io/prometheus/alertmanager:v0.28.1
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager"]
+    volumes:
+      - ./deploy/s6/monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "127.0.0.1:${LIKEFLOW_ALERTMANAGER_PORT:-9093}:9093"
+  alert-receiver:
+    image: public.ecr.aws/docker/library/python:3.11-slim-bookworm
+    command: ["python3", "-u", "/app/receiver.py"]
+    volumes:
+      - ./deploy/s6/monitoring/receiver.py:/app/receiver.py:ro
+    ports:
+      - "127.0.0.1:${LIKEFLOW_ALERT_RECEIVER_PORT:-9081}:8080"
+  grafana:
+    image: grafana/grafana:12.1.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${LIKEFLOW_GRAFANA_PASSWORD:?Set LIKEFLOW_GRAFANA_PASSWORD}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./deploy/s6/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/s6/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${LIKEFLOW_GRAFANA_PORT:-3000}:3000"
+
+volumes:
+  prometheus_data:
+  alertmanager_data:
+  grafana_data:

@@ -3,6 +3,7 @@ package com.likeflow.thumb.service.mq;
 import com.likeflow.thumb.common.ApiException;
 import com.likeflow.thumb.config.ThumbMqSettings;
 import com.likeflow.thumb.util.RedisKeyUtil;
+import com.likeflow.thumb.monitoring.ThumbMetrics;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.core.io.ClassPathResource;
@@ -28,15 +29,17 @@ import java.util.function.Function;
 public class ThumbMqState {
     private final RedisConnectionFactory connections;
     private final ThumbMqSettings settings;
+    private final ThumbMetrics metrics;
     private final String prefix;
     private final String admit;
     private final String read;
     private volatile boolean started;
     private volatile boolean uncertain;
 
-    ThumbMqState(RedisConnectionFactory connections, ThumbMqSettings settings) throws IOException {
+    ThumbMqState(RedisConnectionFactory connections, ThumbMqSettings settings, ThumbMetrics metrics) throws IOException {
         this.connections = connections;
         this.settings = settings;
+        this.metrics = metrics;
         prefix = "likeflow:s4:" + settings.epoch() + ":";
         admit = script("admit-mq.lua");
         read = script("read-mq.lua");
@@ -50,6 +53,7 @@ public class ThumbMqState {
 
     public void requireWritable() {
         if (!started || !settings.writes() || uncertain) {
+            metrics.admissionRejected("local_gate");
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 50300, "点赞写入暂不可用");
         }
     }
@@ -61,13 +65,21 @@ public class ThumbMqState {
             result = admit(user, blog, like, null);
         } catch (JedisException | IllegalStateException error) {
             uncertain = true;
+            metrics.admissionRejected("unknown");
             log.error("S4 mutation outcome unknown; write gate closed", error);
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 50301, "点赞结果未知，请查询当前状态");
         }
         if (result == -1) {
             throw new ApiException(HttpStatus.CONFLICT, 40900, like ? "已点赞" : "尚未点赞");
         }
-        if (result == 0 || result == -2) {
+        if (result != 1) {
+            String reason = switch (result.intValue()) {
+                case -2 -> "in_flight";
+                case -3 -> "capacity";
+                case -4 -> "age";
+                default -> "shared_gate";
+            };
+            metrics.admissionRejected(reason);
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 50300, "点赞积压或恢复中");
         }
     }

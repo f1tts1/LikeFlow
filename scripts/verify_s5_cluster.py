@@ -193,11 +193,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--epoch", required=True)
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--redis-port", type=int, help="Use the test Redis host port for independent reconciliation")
     parser.add_argument("compose", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not args.compose or args.compose[0] != "--" or len(args.compose) < 2:
         parser.error("append -- followed by the disposable Compose command and its options")
-    verify_cluster(Cluster(args.compose[1:], args.epoch), args.port)
+    verify_cluster(Cluster(args.compose[1:], args.epoch, args.redis_port), args.port)
 
 
 if __name__ == "__main__":

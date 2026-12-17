@@ -2,6 +2,7 @@ package com.likeflow.thumb.job;
 
 import com.likeflow.thumb.config.ThumbMqSettings;
 import com.likeflow.thumb.listener.thumb.ThumbConsumer;
+import com.likeflow.thumb.monitoring.ThumbMetrics;
 import com.likeflow.thumb.mapper.ThumbMapper.Pair;
 import com.likeflow.thumb.service.mq.ThumbMqState;
 import lombok.RequiredArgsConstructor;
@@ -35,6 +36,7 @@ class ThumbReconcileJob {
     private final ThumbMqState state;
     private final ThumbMqSettings settings;
     private final ThumbConsumer consumer;
+    private final ThumbMetrics metrics;
 
     @Scheduled(fixedDelayString = "${likeflow.s4.reconcile-delay:60s}")
     public void run() {
@@ -53,6 +55,7 @@ class ThumbReconcileJob {
                     return;
                 }
                 var result = inspect();
+                metrics.reconciliation(!result.stable() ? "deferred" : result.clean() ? "clean" : "difference");
                 if (result.stable()) {
                     if (!result.unsafe().isEmpty()) {
                         state.closeSharedGate();
@@ -61,6 +64,7 @@ class ThumbReconcileJob {
                 }
             });
         } catch (IllegalStateException | NumberFormatException | JedisDataException error) {
+            metrics.reconciliation("unsafe");
             state.closeSharedGate();
             log.error("S4 reconciliation cannot establish trustworthy state; writes closed", error);
         } catch (Exception error) {

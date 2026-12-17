@@ -10,13 +10,13 @@ if redis.call('TYPE', stream).ok ~= 'stream' then
     return redis.error_reply('S4 outbox missing')
 end
 if redis.call('XLEN', stream) >= tonumber(maxPending) then
-    return 0
+    return -3
 end
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 local oldest = redis.call('XRANGE', stream, '-', '+', 'COUNT', 1)[1]
 if oldest and now - tonumber(oldest[2][2]) >= tonumber(maxAge) then
-    return 0
+    return -4
 end
 local present = redis.call('HGET', user, blog)
 local prior = redis.call('HGET', target, blog)

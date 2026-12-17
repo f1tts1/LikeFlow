@@ -1,0 +1,61 @@
+groups:
+  - name: likeflow
+    rules:
+      - record: likeflow:thumb:outbox_pressure
+        expr: max(likeflow_thumb_outbox_pending / likeflow_thumb_outbox_capacity)
+      - record: likeflow:thumb:dlq_retained
+        expr: max(likeflow_thumb_broker_dlq_retained)
+      - alert: LikeFlowAppTargetDown
+        expr: up{job="likeflow"} == 0
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: LikeFlow application scrape unavailable
+      - alert: LikeFlowOutboxPressure
+        expr: likeflow:thumb:outbox_pressure >= 0.7 or max(likeflow_thumb_outbox_oldest_seconds) >= 15
+        for: 5s
+        labels:
+          severity: warning
+        annotations:
+          summary: Thumb outbox approaching admission limit
+      - alert: LikeFlowWriteGateClosed
+        expr: max(likeflow_thumb_admission_in_flight) == 1 or max(likeflow_thumb_admission_closed) == 1
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: Shared thumb admission gate is held
+      - alert: LikeFlowTelemetryStale
+        expr: time() - max by (source) (likeflow_thumb_monitor_sample_timestamp_seconds) > 30
+        for: 10s
+        labels:
+          severity: warning
+        annotations:
+          summary: No fresh Redis or RocketMQ snapshot
+      - alert: LikeFlowCircuitOpen
+        expr: likeflow_thumb_circuit_state > 0
+        for: 5s
+        labels:
+          severity: warning
+        annotations:
+          summary: A thumb dependency circuit has restricted calls
+      - alert: LikeFlowUnknownAdmission
+        expr: sum(increase(likeflow_thumb_requests_total{outcome="unknown"}[3m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: A thumb request returned an unknown result
+      - alert: LikeFlowNewDeadLetters
+        expr: delta(likeflow:thumb:dlq_retained[5m]) > 0
+        for: 10s
+        labels:
+          severity: warning
+        annotations:
+          summary: The retained thumb dead-letter count increased
+      - alert: LikeFlowReconcileDifference
+        expr: sum(increase(likeflow_thumb_reconcile_total{outcome=~"difference|unsafe"}[10m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: Thumb reconciliation reported divergence

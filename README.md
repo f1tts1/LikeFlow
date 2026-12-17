@@ -27,6 +27,23 @@ docker compose up -d --wait app-a app-b web
 
 4. 浏览器打开 http://127.0.0.1:8080，用种子用户 `101` 或 `102` 验证登录、列表、详情、深链刷新和退出。只读核对后设置 `LIKEFLOW_S4_WRITES=true`，重新创建两个应用容器，再从页面点赞与取消。长期运行时复用原 epoch 及原卷。只有一个副本时可仅启动 `app-a web`。应用就绪探针为 `/api/ready`，Nginx upstream 日志可以核实分发。替换副本后等待就绪和代理的两秒 DNS 更新周期。实例中断时个别在途请求可能失败，客户端通过详情核实未知写入结果。
 
+## 指标、告警与保护
+
+在双实例已运行的 Compose 项目中，将 `compose.s6.yaml` 追加到 `COMPOSE_FILE` 并设置 `LIKEFLOW_GRAFANA_PASSWORD`。原 Jar、前端构建和数据卷可继续使用。重新启动应用以开启独立管理端口。
+
+```sh
+export COMPOSE_FILE=compose.yaml:compose.rocketmq.yaml:compose.s5.yaml:compose.s6.yaml
+docker compose config -q
+docker compose up -d --wait app-a app-b prometheus grafana alertmanager alert-receiver
+docker compose exec -T prometheus promtool check rules /etc/prometheus/rules.yml
+```
+
+Grafana 在本机 3000 端口提供预置的 LikeFlow 面板。Prometheus 通过容器内 9200 端口抓两个应用的 Actuator 指标，业务网关不转发管理路径。Alertmanager 向 Compose 内的本地接收器发通知，本机 9081 端口的 `/alerts` 提供近 100 条验收回执。抓取缺失不等同于积压为零。统计共享 Stream 和消费组时先在数据源内求和，再合并副本对同一资源的采样。
+
+入口限流由 `LIKEFLOW_THUMB_RATE` 和 `LIKEFLOW_THUMB_BURST` 控制，默认先记录超额请求（`LIKEFLOW_THUMB_LIMIT_DRY_RUN=on`）。将其改为 `off` 并重建网关后，两个赞撤端点共享额度，超额返回 429/42900 和 Retry-After。此时请求尚未进入应用。维持监控和其他路由可用。
+
+`LIKEFLOW_S6_CIRCUITS` 可针对博客存在性查询和 RocketMQ 在线发布启用熔断。候选窗口为连续五次失败、打开五秒、一次半开探测。博客校验拒绝发生在 Lua 前，返回 50300。Broker 中断按原上限和最老年龄约束待结算，SEND_OK 缺失时保留原键和游标。恢复时先看依赖、闸门与积压，按下文流程核实结果未知、走离线恢复、追平和对账。
+
 ## 数据库与单 Jar 部署
 
 下列独立项目启动命令适用于宿主直接运行 Jar。双实例使用上一节的中间件启动命令。设置并导出 `MYSQL_ROOT_PASSWORD`。Redis 使用 AOF always、noeviction、持久卷和默认 256 MiB 内存上限。MySQL、Redis 和 Broker 都使用持久卷。
@@ -68,8 +85,8 @@ export LIKEFLOW_DB_USER=likeflow
 # 导出 LIKEFLOW_DB_PASSWORD。首次初始化时生成并保存 epoch。
 export LIKEFLOW_S4_EPOCH=$(uuidgen | tr '[:upper:]' '[:lower:]')
 export LIKEFLOW_S4_WRITES=false
-java -jar target/likeflow-5.0.0.jar --spring.main.web-application-type=none --likeflow.s4.action=initialize
-java -jar target/likeflow-5.0.0.jar
+java -jar target/likeflow-6.0.0.jar --spring.main.web-application-type=none --likeflow.s4.action=initialize
+java -jar target/likeflow-6.0.0.jar
 ```
 
 核对存量、详情和列表后，受控重启并设置 `LIKEFLOW_S4_WRITES=true`。日常同卷重启复用已经保存的 `LIKEFLOW_S4_EPOCH`。初始化失败后检查持久卷和数据库再以新 epoch 重做。会话保留原 `SESSION` Cookie、序列化和独立命名空间。配置见 [.env.example](.env.example)。
@@ -107,10 +124,14 @@ python3 scripts/reconcile_s4.py --db likeflow --epoch "$LIKEFLOW_S4_EPOCH" --exp
 
 ```sh
 export LIKEFLOW_S4_WRITES=false
-java -jar target/likeflow-5.0.0.jar --spring.main.web-application-type=none --likeflow.s4.action=reconcile
+java -jar target/likeflow-6.0.0.jar --spring.main.web-application-type=none --likeflow.s4.action=reconcile
 ```
 
 Redis 目标缺失、个人态与目标不符、DB 水位领先等情况要保留现场并用独立预期核查。死信和重驱记录保留到 MySQL 及独立对账确认。
+
+### v5 同卷升级与回退
+
+S6 沿用 S5 数据与事件格式。可先通过配置切回仅业务部署。回退 Jar 前停写、等在途、处理共享标记、排空并独立对账，保留原卷、Cookie、活动 epoch 和主题组。
 
 ### v4 同卷升级与回退
 
@@ -145,7 +166,7 @@ JSON 响应包含 `code`、`data`、`message`，成功业务码为 `0`。ID 返�
 
 ```sh
 ./mvnw -B -ntp -Dtest=RocketMqProbeIT test
-python3 scripts/verify_s4.py --project likeflow-s4-data --jar target/likeflow-5.0.0.jar \
+python3 scripts/verify_s4.py --project likeflow-s4-data --jar target/likeflow-6.0.0.jar \
   --s3-jar /path/to/likeflow-3.0.0.jar --logs /tmp/likeflow-s4 \
   --broker-compose compose.rocketmq.yaml --broker-project likeflow-s4-mq
 ```
@@ -157,3 +178,5 @@ python3 scripts/verify_s4.py --project likeflow-s4-data --jar target/likeflow-5.
 前端通过真实 Chromium 运行 `node scripts/verify_s5_browser.cjs`，验收环境需安装 Playwright 和 Chromium。脚本通过 `LIKEFLOW_BROWSER_URL` 连接测试网关并使用种子数据。双实例故障试验入口为 `python3 scripts/verify_s5_cluster.py --epoch "$LIKEFLOW_S4_EPOCH" -- docker compose`，只对专用测试项目执行。
 
 虚拟线程开关是 `LIKEFLOW_VIRTUAL_THREADS`。默认值为 false。可在隔离环境启用 `LIKEFLOW_PROFILE=benchmark`，用 `scripts/benchmark_s5.py` 记录实际请求线程类型、池样本、延迟、受理、落库及追平情况。
+
+S6 验收可用 `python3 scripts/verify_s6.py --epoch "$LIKEFLOW_S4_EPOCH" --scenario monitoring -- docker compose`。专用测试环境选用 `database`、`broker`、`redis` 或 `rate` 触发故障。数据库和 Broker 场景开启熔断，限流场景关闭 dry run。故障脚本会重启测试服务并检查关系及计数。

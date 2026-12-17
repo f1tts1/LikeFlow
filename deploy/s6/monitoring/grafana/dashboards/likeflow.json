@@ -1,0 +1,347 @@
+{
+  "uid": "likeflow-overview",
+  "title": "LikeFlow",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "HTTP throughput",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      },
+      "datasource": {
+        "uid": "likeflow-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (method, status) (rate(http_server_requests_seconds_count{job=\"likeflow\"}[1m]))",
+          "legendFormat": "{{method}} {{status}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "HTTP p99 by route",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "datasource": {
+        "uid": "likeflow-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, method, uri) (rate(http_server_requests_seconds_bucket{job=\"likeflow\"}[1m])))",
+          "legendFormat": "{{method}} {{uri}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Thumb outcomes and admission gates",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      },
+      "datasource": {
+        "uid": "likeflow-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (action,outcome) (rate(likeflow_thumb_requests_total[1m]))",
+          "legendFormat": "{{action}} {{outcome}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (reason) (rate(likeflow_thumb_admission_rejected_total[1m]))",
+          "legendFormat": "{{reason}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Publish and commit throughput",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "datasource": {
+        "uid": "likeflow-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(likeflow_thumb_publish_messages_total{outcome=\"advanced\"}[1m]))",
+          "legendFormat": "Cursor advanced",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (action) (rate(likeflow_thumb_commit_rows_total[1m]))",
+          "legendFormat": "{{action}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Retained events and Broker queues",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "datasource": {
+        "uid": "likeflow-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "max(likeflow_thumb_outbox_pending)",
+          "legendFormat": "Outbox",
+          "refId": "A"
+        },
+        {
+          "expr": "max(likeflow_thumb_broker_pending)",
+          "legendFormat": "Broker group lag",
+          "refId": "B"
+        },
+        {
+          "expr": "max(likeflow_thumb_broker_dlq_retained)",
+          "legendFormat": "DLQ retained",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Stage age",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "datasource": {
+        "uid": "likeflow-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "max(likeflow_thumb_outbox_oldest_seconds)",
+          "legendFormat": "Oldest retained",
+          "refId": "A"
+        },
+        {
+          "expr": "max(likeflow_thumb_outbox_unpublished_oldest_seconds)",
+          "legendFormat": "Oldest unpublished",
+          "refId": "B"
+        },
+        {
+          "expr": "max(likeflow_thumb_outbox_published_unsettled_oldest_seconds)",
+          "legendFormat": "Oldest published, unsettled",
+          "refId": "D"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(likeflow_thumb_commit_age_seconds_bucket[1m])))",
+          "legendFormat": "Commit age p95",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "JDBC and Redis pool waits",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "datasource": {
+        "uid": "likeflow-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "hikaricp_connections_active",
+          "legendFormat": "DB active {{instance}}",
+          "refId": "A"
+        },
+        {
+          "expr": "hikaricp_connections_pending",
+          "legendFormat": "DB waiting {{instance}}",
+          "refId": "B"
+        },
+        {
+          "expr": "likeflow_thumb_redis_pool_active",
+          "legendFormat": "Redis active {{instance}}",
+          "refId": "C"
+        },
+        {
+          "expr": "likeflow_thumb_redis_pool_waiting",
+          "legendFormat": "Redis waiting {{instance}}",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Circuits and shared admission state",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "datasource": {
+        "uid": "likeflow-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "likeflow_thumb_circuit_state",
+          "legendFormat": "{{instance}} {{dependency}}",
+          "refId": "A"
+        },
+        {
+          "expr": "max(likeflow_thumb_admission_in_flight)",
+          "legendFormat": "In flight",
+          "refId": "B"
+        },
+        {
+          "expr": "max(likeflow_thumb_admission_closed)",
+          "legendFormat": "Shared gate",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "JVM resources",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        }
+      },
+      "datasource": {
+        "uid": "likeflow-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "process_cpu_usage",
+          "legendFormat": "Process CPU {{instance}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by(instance)(jvm_memory_used_bytes{area=\"heap\"}) / sum by(instance)(jvm_memory_max_bytes{area=\"heap\"} > 0)",
+          "legendFormat": "Heap used {{instance}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Reconciliation outcomes",
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "datasource": {
+        "uid": "likeflow-prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by(outcome)(increase(likeflow_thumb_reconcile_total[10m]))",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

@@ -30,6 +30,18 @@ async function main() {
     await detail();
     const firstCookie = (await context.cookies()).find(cookie => cookie.name === 'SESSION');
     assert(firstCookie.httpOnly && firstCookie.sameSite === 'Lax' && firstCookie.path === '/');
+    if (process.env.LIKEFLOW_VERIFY_RATE_UI === 'true') {
+      const rejected = '**/api/thumb/do';
+      await page.route(rejected, route => route.fulfill({
+        status: 429,
+        json: { code: 42900, data: null, message: '操作过于频繁，请稍后重试' },
+      }));
+      await page.getByRole('button', { name: '点赞', exact: true }).click();
+      await page.getByText('操作过于频繁，请稍后重试').waitFor();
+      assert.equal(await page.getByRole('button', { name: '点赞', exact: true }).getAttribute('aria-pressed'), 'false');
+      assert.equal(await page.getByRole('button', { name: '重新查询' }).count(), 0);
+      await page.unroute(rejected);
+    }
     let likeWrites = 0;
     page.on('request', request => {
       if (new URL(request.url()).pathname === '/api/thumb/do') likeWrites++;

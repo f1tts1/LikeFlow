@@ -1,6 +1,9 @@
 package com.likeflow.thumb.service.impl;
 
 import com.likeflow.thumb.common.ApiException;
+import com.likeflow.thumb.config.ThumbCircuits;
+import com.likeflow.thumb.monitoring.ThumbMetrics;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import com.likeflow.thumb.mapper.BlogMapper;
 import com.likeflow.thumb.model.dto.thumb.DoThumbRequest;
 import com.likeflow.thumb.service.ThumbService;
@@ -22,6 +25,8 @@ public class ThumbServiceMQImpl implements ThumbService {
     private final UserService users;
     private final BlogMapper blogs;
     private final ThumbMqState state;
+    private final ThumbCircuits circuits;
+    private final ThumbMetrics metrics;
 
     @Override
     public Boolean doThumb(DoThumbRequest thumb, HttpServletRequest request) {
@@ -52,10 +57,14 @@ public class ThumbServiceMQImpl implements ThumbService {
         }
         state.requireWritable();
         try {
-            if (!blogs.existsById(blogId)) {
+            if (!circuits.database().executeSupplier(() -> blogs.existsById(blogId))) {
                 throw ApiException.notFound("博客不存在");
             }
+        } catch (CallNotPermittedException error) {
+            metrics.admissionRejected("db_circuit");
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 50300, "博客校验正在恢复");
         } catch (DataAccessException error) {
+            metrics.admissionRejected("db_unavailable");
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 50300, "博客校验暂不可用");
         }
         state.change(user.getId(), blogId, like);

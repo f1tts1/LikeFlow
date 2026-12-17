@@ -2,6 +2,7 @@ package com.likeflow.thumb.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.likeflow.thumb.listener.thumb.ThumbConsumer;
+import com.likeflow.thumb.monitoring.ThumbMetrics;
 import com.likeflow.thumb.listener.thumb.msg.ThumbEvent;
 import com.likeflow.thumb.service.mq.ThumbMqState;
 import jakarta.annotation.PreDestroy;
@@ -33,7 +34,7 @@ public class ThumbConsumerConfig {
     private final DefaultMQProducer producer;
     private final DefaultMQPushConsumer consumer;
 
-    public ThumbConsumerConfig(ThumbMqSettings settings, ObjectMapper json, ThumbConsumer thumbs, ThumbMqState state) {
+    public ThumbConsumerConfig(ThumbMqSettings settings, ObjectMapper json, ThumbConsumer thumbs, ThumbMqState state, ThumbMetrics metrics) {
         producer = new DefaultMQProducer("thumb-publisher");
         producer.setNamesrvAddr(settings.nameserver());
         producer.setVipChannelEnabled(false);
@@ -69,6 +70,7 @@ public class ThumbConsumerConfig {
                 for (var message : malformed) {
                     consumer.sendMessageBack(message, 0, context.getMessageQueue().getBrokerName());
                 }
+                metrics.consume(malformed.isEmpty() ? "confirmed" : "malformed");
                 return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
             } catch (ThumbConsumer.InactiveEpochException error) {
                 state.stopWrites();
@@ -78,6 +80,7 @@ public class ThumbConsumerConfig {
                 log.warn("Thumb consumption failed batch size={} keys={}", messages.size(),
                         messages.stream().map(MessageExt::getKeys).toList(), error);
             }
+            metrics.consume("retry");
             return ConsumeConcurrentlyStatus.RECONSUME_LATER;
         });
     }

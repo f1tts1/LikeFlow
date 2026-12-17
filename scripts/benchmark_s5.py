@@ -74,10 +74,11 @@ def sample(args, cluster):
                     code = (reply.status, result["code"])
                 if code == (200, 0) and writing:
                     liked.symmetric_difference_update({pair})
-                elif code != (200, 0) and code != (503, 50300):
+                elif code not in {(200, 0), (503, 50300)} and not (writing and code == (429, 42900)):
                     raise AssertionError((code, result))
                 if tick * period >= offset:
-                    threads.add(thread)
+                    if code != (429, 42900):
+                        threads.add(thread)
                     role = "write" if writing else "read"
                     counts[role, code[1]] += 1
                     latencies.append((role, code[1], time.monotonic() - start))
@@ -134,15 +135,23 @@ def sample(args, cluster):
         success = [sample for _, _, latencies, _, _ in reports for name, code, sample in latencies
                    if name == role and code == 0]
         metrics[role] = dict(success=counters[role, 0], unavailable=counters[role, 50300],
-                             rps=round(counters[role, 0] / args.seconds, 2),
+                             limited=counters[role, 42900], rps=round(counters[role, 0] / args.seconds, 2),
                              latency=percentiles(success) if success else {})
     print(json.dumps(metrics), flush=True)
 
     # Restore the same relationship baseline before the next paired sample.
     with closing(HTTPConnection("127.0.0.1", args.port, timeout=10)) as conn:
         for user, blog in sorted(expected):
-            data, _ = request(conn, "/thumb/undo", cookies[user], blog)
-            assert data is True
+            for attempt in range(3):
+                conn.request("POST", "/api/thumb/undo", json.dumps({"blogId": str(blog)}),
+                             {"Cookie": cookies[user], "Content-Type": "application/json"})
+                with conn.getresponse() as reply:
+                    result = json.loads(reply.read())
+                    if (reply.status, result["code"]) == (429, 42900) and attempt < 2:
+                        time.sleep(1)
+                        continue
+                    assert (reply.status, result["code"], result["data"]) == (200, 0, True), result
+                    break
     cluster.drained(set())
 
 

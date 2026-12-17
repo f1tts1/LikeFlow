@@ -2,6 +2,10 @@ package com.likeflow.thumb.service.mq;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.likeflow.thumb.config.ThumbConsumerConfig;
+import com.likeflow.thumb.config.ThumbCircuits;
+import com.likeflow.thumb.monitoring.ThumbMetrics;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import com.likeflow.thumb.config.ThumbMqSettings;
 import com.likeflow.thumb.listener.thumb.ThumbConsumer;
 import com.likeflow.thumb.listener.thumb.msg.ThumbEvent;
@@ -33,6 +37,8 @@ public class ThumbOutbox {
     private final ThumbConsumerConfig rocket;
     private final ThumbConsumer consumer;
     private final ObjectMapper json;
+    private final ThumbCircuits circuits;
+    private final ThumbMetrics metrics;
 
     @Scheduled(fixedDelayString = "${likeflow.s4.publish-delay:100ms}")
     public void run() {
@@ -43,6 +49,8 @@ public class ThumbOutbox {
             consumer.requireActive(false);
             settle();
             publish();
+        } catch (CallNotPermittedException skipped) {
+            // The retained page is eligible for the next probe.
         } catch (ThumbConsumer.InactiveEpochException error) {
             state.stopWrites();
             log.warn("Skipped S4 publishing for inactive epoch {}", settings.epoch());
@@ -52,6 +60,10 @@ public class ThumbOutbox {
     }
 
     private void publish() throws Exception {
+        if (circuits.broker().getState() == CircuitBreaker.State.OPEN) {
+            metrics.publish("circuit_open", 0);
+            return;
+        }
         var page = state.redis(jedis -> {
             String meta = state.key("meta");
             String cursor = jedis.hget(meta, "published");
@@ -79,7 +91,17 @@ public class ThumbOutbox {
         for (var entry : entries) {
             messages.add(message(event(entry, settings.epoch())));
         }
-        String messageIds = send(messages);
+        String messageIds;
+        try {
+            messageIds = circuits.broker().executeCallable(() -> send(messages));
+            metrics.publish("confirmed", messages.size());
+        } catch (CallNotPermittedException error) {
+            metrics.publish("circuit_open", 0);
+            throw error;
+        } catch (Exception error) {
+            metrics.publish("failed", messages.size());
+            throw error;
+        }
         String last = entries.getLast().getID().toString();
         state.redis(jedis -> {
             var advanced = jedis.eval("""
@@ -89,6 +111,9 @@ public class ThumbOutbox {
                     """, List.of(state.key("meta")), List.of(page.cursor(), last));
             if (Long.valueOf(1).equals(advanced)) {
                 ThumbMqState.confirm(jedis);
+                metrics.publish("advanced", entries.size());
+            } else {
+                metrics.publish("duplicate_page", entries.size());
             }
             return null;
         });
@@ -129,7 +154,7 @@ public class ThumbOutbox {
 
     private String send(List<Message> messages) throws Exception {
         var result = messages.size() == 1
-                ? rocket.producer().send(messages.getFirst()) : rocket.producer().send(messages);
+                ? rocket.producer().send(messages.getFirst(), 1500) : rocket.producer().send(messages, 1500);
         if (result.getSendStatus() != SendStatus.SEND_OK) {
             throw new IllegalStateException("Unconfirmed S4 publish from " + messages.getFirst().getKeys()
                     + " size=" + messages.size() + " " + result.getSendStatus());

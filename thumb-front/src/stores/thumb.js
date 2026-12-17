@@ -25,7 +25,7 @@ export const useThumbStore = defineStore('thumb', {
         const code = error.response?.data?.code;
         if (code === 40100) {
           await user.restoreLogin();
-        } else if ([40000, 40400, 50300].includes(code)) {
+        } else if ([40000, 40400, 42900, 50300].includes(code)) {
           this.message[id] = error.response.data.message;
         } else {
           this.unknown[id] = true;

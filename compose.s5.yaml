@@ -1,5 +1,5 @@
 x-app: &app
-  image: likeflow-s5-app:5.0.0
+  image: likeflow-app:6.0.0
   build:
     context: .
     dockerfile: deploy/s5/app.Dockerfile
@@ -15,6 +15,9 @@ x-app: &app
     LIKEFLOW_REDIS_PORT: 6379
     LIKEFLOW_S4_NAMESERVER: namesrv:9876
     LIKEFLOW_S4_EPOCH: ${LIKEFLOW_S4_EPOCH:?Set LIKEFLOW_S4_EPOCH}
+    LIKEFLOW_S4_MAX_PENDING: ${LIKEFLOW_S4_MAX_PENDING:-10000}
+    LIKEFLOW_S4_MAX_AGE_MILLIS: ${LIKEFLOW_S4_MAX_AGE_MILLIS:-30000}
+    LIKEFLOW_S4_MAX_RETRIES: ${LIKEFLOW_S4_MAX_RETRIES:-3}
     LIKEFLOW_S4_WRITES: ${LIKEFLOW_S4_WRITES:-false}
     LOGGING_LEVEL_COM_LIKEFLOW_THUMB_LISTENER_THUMB: ${LIKEFLOW_CONSUMER_LOG_LEVEL:-INFO}
     SPRING_PROFILES_ACTIVE: ${LIKEFLOW_PROFILE:-default}
@@ -45,6 +48,10 @@ services:
         sed "s/^brokerIP1=.*/brokerIP1=$$(hostname -i | cut -d' ' -f1)/" /tmp/likeflow-broker.conf > /tmp/s5-broker.conf
         exec sh mqbroker -c /tmp/s5-broker.conf
   web:
+    environment:
+      LIKEFLOW_THUMB_RATE: ${LIKEFLOW_THUMB_RATE:-64r/s}
+      LIKEFLOW_THUMB_BURST: ${LIKEFLOW_THUMB_BURST:-16}
+      LIKEFLOW_THUMB_LIMIT_DRY_RUN: ${LIKEFLOW_THUMB_LIMIT_DRY_RUN:-on}
     build:
       context: .
       dockerfile: deploy/s5/web.Dockerfile
