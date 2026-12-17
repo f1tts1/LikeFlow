@@ -6,5 +6,7 @@ import jakarta.servlet.http.HttpServletRequest;
 public interface UserService {
     User login(long userId, HttpServletRequest request);
 
+    void logout(HttpServletRequest request);
+
     User getLoginUser(HttpServletRequest request);
 }

@@ -19,6 +19,12 @@ public class UserController {
         return BaseResponse.success(userService.login(ApiException.parseId(userId), request));
     }
 
+    @PostMapping("/logout")
+    public BaseResponse<Boolean> logout(HttpServletRequest request) {
+        userService.logout(request);
+        return BaseResponse.success(true);
+    }
+
     @GetMapping("/get/login")
     public BaseResponse<User> getLoginUser(HttpServletRequest request) {
         return BaseResponse.success(userService.getLoginUser(request));

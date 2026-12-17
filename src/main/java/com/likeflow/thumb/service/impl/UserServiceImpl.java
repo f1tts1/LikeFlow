@@ -35,6 +35,14 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
+    public void logout(HttpServletRequest request) {
+        HttpSession session = request.getSession(false);
+        if (session != null) {
+            session.invalidate();
+        }
+    }
+
+    @Override
     public User getLoginUser(HttpServletRequest request) {
         HttpSession session = request.getSession(false);
         return session == null ? null : (User) session.getAttribute(LOGIN_USER);

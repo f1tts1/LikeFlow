@@ -350,6 +350,19 @@ class MySqlApiTest {
         return http.exchange("/api/thumb/" + action, HttpMethod.POST, new HttpEntity<>(payload, headers), JsonNode.class);
     }
 
+    @Test
+    void logoutInvalidatesTheOriginalCookieAndIsRepeatable() {
+        String cookie = login(101);
+        var headers = new HttpHeaders();
+        headers.set(HttpHeaders.COOKIE, cookie);
+        for (int i = 0; i < 2; i++) {
+            var response = http.exchange("/api/user/logout", HttpMethod.POST,
+                    new HttpEntity<>(headers), JsonNode.class);
+            assertThat(expect(response, 200, 0).booleanValue()).isTrue();
+            assertThat(expect(get("/user/get/login", cookie), 200, 0).isNull()).isTrue();
+        }
+    }
+
     private String login(long id) {
         var response = get("/user/login?userId=" + id, null);
         assertThat(expect(response, 200, 0).get("id").textValue()).isEqualTo(Long.toString(id));
