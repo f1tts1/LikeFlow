@@ -113,7 +113,7 @@ def verify_lost_reply(deploy, cookie, expected, gate, serve, topic_end):
     gate.key = f"{epoch}:{version}"
     second = deploy.login(102)
     with interrupted_at(deploy, cookie, "com.likeflow.thumb.service.mq.ThumbOutbox",
-                        "var next = jedis.xrange", serve) as paused:
+                        "try (var tx = jedis.multi())", serve) as paused:
         paused()
         deploy.change(cookie, 201, True)
         deploy.change(second, 201, True)
