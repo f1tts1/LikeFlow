@@ -17,7 +17,7 @@ async function main() {
     async function login(userId) {
       const switchUser = page.getByRole('button', { name: '切换用户' });
       if (await switchUser.isVisible()) await switchUser.click();
-      else await page.goto('/login');
+      else if (new URL(page.url()).pathname !== '/login') await page.goto('/login');
       await page.getByLabel('用户ID').fill(userId);
       await page.getByRole('button', { name: '登录', exact: true }).click();
       await page.getByText('精选博客', { exact: true }).waitFor();
@@ -30,8 +30,14 @@ async function main() {
     await detail();
     const firstCookie = (await context.cookies()).find(cookie => cookie.name === 'SESSION');
     assert(firstCookie.httpOnly && firstCookie.sameSite === 'Lax' && firstCookie.path === '/');
-    await page.getByRole('button', { name: '点赞', exact: true }).click();
+    let likeWrites = 0;
+    page.on('request', request => {
+      if (new URL(request.url()).pathname === '/api/thumb/do') likeWrites++;
+    });
+    await page.getByRole('button', { name: '点赞', exact: true }).dblclick();
     await page.getByRole('button', { name: '取消点赞', exact: true }).waitFor();
+    assert.equal(likeWrites, 1);
+    await page.evaluate(() => localStorage.setItem('userId', '102'));
     const replayedLogins = [];
     page.on('request', request => {
       if (new URL(request.url()).pathname === '/api/user/login') replayedLogins.push(request.url());
@@ -39,7 +45,39 @@ async function main() {
     await page.reload();
     await page.getByRole('button', { name: '取消点赞', exact: true }).waitFor();
     assert.equal(replayedLogins.length, 0);
+    await page.getByText('用户 101', { exact: true }).waitFor();
+    await page.goto('/');
+    let releaseOldRead;
+    let sawOldRead;
+    let fulfilledOldRead;
+    const paused = new Promise(resolve => { sawOldRead = resolve; });
+    const hold = new Promise(resolve => { releaseOldRead = resolve; });
+    const completed = new Promise(resolve => { fulfilledOldRead = resolve; });
+    const oldDetail = '**/api/blog/get?blogId=' + id;
+    await page.route(oldDetail, async route => {
+      const original = await route.fetch();
+      assert.equal((await original.json()).data.hasThumb, true);
+      sawOldRead();
+      await hold;
+      await route.fulfill({ response: original });
+      fulfilledOldRead();
+    });
+    await detail();
+    await paused;
+    // Move the Vue route while the old user's detail response is held in the browser.
+    await page.getByRole('button', { name: '切换用户' }).dispatchEvent('click');
+    await page.waitForURL('**/login');
     await login('102');
+    const card = page.locator('.blog-card-container').filter({ hasText: '大 ID 博客' });
+    await card.getByRole('button', { name: '点赞', exact: true }).waitFor();
+    releaseOldRead();
+    await completed;
+    await page.unroute(oldDetail);
+    await page.waitForFunction(() => {
+      const target = Array.from(document.querySelectorAll('.blog-card-container'))
+        .find(card => card.textContent.includes('大 ID 博客'));
+      return target?.querySelector('.thumb-button')?.getAttribute('aria-pressed') === 'false';
+    });
     await detail();
     await page.getByRole('button', { name: '点赞', exact: true }).waitFor();
     assert.notEqual((await context.cookies()).find(c => c.name === 'SESSION').value, firstCookie.value);
@@ -82,7 +120,7 @@ async function main() {
     await oldPage.goto('/missing-s5-route');
     await oldPage.getByText('404', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
-    console.log('Chromium passed login, session rotation, deep link, large ID, accepted like, refresh, user switch, lost undo response, logout and old cookie');
+    console.log('Chromium passed login, rotation, deep link, large IDs, debouncing, refresh, late identity response, conflict, lost response, logout, old cookie and 404');
   } finally {
     await browser.close();
   }
