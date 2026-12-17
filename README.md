@@ -44,6 +44,15 @@ Grafana 在本机 3000 端口提供预置的 LikeFlow 面板。Prometheus 通过
 
 `LIKEFLOW_S6_CIRCUITS` 可针对博客存在性查询和 RocketMQ 在线发布启用熔断。候选窗口为连续五次失败、打开五秒、一次半开探测。博客校验拒绝发生在 Lua 前，返回 50300。Broker 中断按原上限和最老年龄约束待结算，SEND_OK 缺失时保留原键和游标。恢复时先看依赖、闸门与积压，按下文流程核实结果未知、走离线恢复、追平和对账。
 
+告警排查顺序如下。
+
+| 观测 | 排查入口 |
+| --- | --- |
+| LikeFlowAppTargetDown、LikeFlowTelemetryStale | 从 Prometheus targets 区分应用抓取失败和 Redis/Broker 的采样时间过期。用网关访问日志核实原请求是否进入存活实例。 |
+| LikeFlowOutboxPressure、LikeFlowCircuitOpen | 看最老未发布事件、已发布待结算年龄和 Broker 消费组滞后。熔断状态值分别为 0 关闭、1 打开、2 半开、-1 禁用。复位依赖后观察真实半开成功，确认 Redis 待发及 Broker 组位点收敛。 |
+| LikeFlowWriteGateClosed、LikeFlowUnknownAdmission | 核验当前 epoch、AOF 和共享 inFlight 状态。停止写入口和应用后，按下文的 recover 流程处理，并保留未知请求的核实记录。 |
+| LikeFlowNewDeadLetters、LikeFlowReconcileDifference | 核对死信逻辑键、Redis 版本及 MySQL 水位。按下文离线修复或重驱，恢复写入口前运行独立对账。 |
+
 ## 数据库与单 Jar 部署
 
 下列独立项目启动命令适用于宿主直接运行 Jar。双实例使用上一节的中间件启动命令。设置并导出 `MYSQL_ROOT_PASSWORD`。Redis 使用 AOF always、noeviction、持久卷和默认 256 MiB 内存上限。MySQL、Redis 和 Broker 都使用持久卷。
